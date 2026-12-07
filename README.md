@@ -2,11 +2,16 @@
 
 LocalDrive is a Windows desktop app that mounts a TeraBox account as a drive letter. Browse files in File Explorer and compatible Windows apps; choose where its working cache is stored.
 
-> **Status:** Windows x64, version 1.4.1. The latest published installer is available from [GitHub Releases](https://github.com/RaghavSharma006/LocalDrive/releases). The TeraBox connector is an unofficial, community-maintained beta. A successful browser sign-in does not guarantee that TeraBox will accept the session when connecting the drive.
+## Download for Windows x64
+
+- **Stable (recommended):** [Download LocalDrive v1.4.1](https://github.com/RaveroCreates/LocalDrive/releases/download/v1.4.1/LocalDrive-1.4.1-Setup-win-x64.exe). The installer reached **243 GitHub downloads** on Dec 7, 2026 ([download counter](https://api.github.com/repos/RaveroCreates/LocalDrive/releases/assets/676735759)).
+- **Testing only:** [LocalDrive v1.4.2 Beta 5](https://github.com/RaveroCreates/LocalDrive/releases/tag/v1.4.2-beta.5). Try this build if you want to test the experimental Steam changes.
+
+> The TeraBox connector is unofficial and community-maintained. A successful browser sign-in does not guarantee that TeraBox will accept the session when connecting the drive.
 
 ## Install
 
-1. Download `LocalDrive-<version>-Setup-win-x64.exe` from [Releases](https://github.com/RaghavSharma006/LocalDrive/releases).
+1. Download the recommended Windows x64 installer above.
 2. Run setup. If WinFsp is missing, setup downloads its official signed installer, verifies its SHA-256 and Authenticode signature, and asks Windows to install it with the normal administrator prompt.
 3. Sign in to TeraBox in LocalDrive, select a free drive letter, then choose **Connect drive**.
 
