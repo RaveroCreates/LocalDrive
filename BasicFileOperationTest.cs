@@ -23,6 +23,32 @@ internal static class BasicFileOperationTest
             bool hashMatches = SHA256.HashData(File.ReadAllBytes(cloudPath)).SequenceEqual(SHA256.HashData(expected));
             File.Copy(cloudPath, localCopy);
             bool roundTripMatches = File.ReadAllBytes(localCopy).SequenceEqual(expected);
+            // Exercise Steam-like allocation, random writes, flush, and rename.
+            string staged = Path.Combine(testDirectory, "download.tmp");
+            string installed = Path.Combine(testDirectory, "installed.bin");
+            try
+            {
+                using (var stream = new FileStream(staged, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    stream.SetLength(1024 * 1024);
+                    stream.Position = 512 * 1024;
+                    stream.Write(expected);
+                    stream.Flush(true);
+                    stream.Position = 512 * 1024;
+                    byte[] actual = new byte[expected.Length];
+                    stream.ReadExactly(actual);
+                    if (!actual.SequenceEqual(expected)) throw new IOException("Random write verification failed.");
+                }
+                File.Move(staged, installed);
+                if (new FileInfo(installed).Length != 1024 * 1024) throw new IOException("Allocation or rename verification failed.");
+                File.Delete(installed);
+                Console.WriteLine("Allocation, random write, flush, rename: PASS");
+            }
+            finally
+            {
+                if (File.Exists(staged)) File.Delete(staged);
+                if (File.Exists(installed)) File.Delete(installed);
+            }
             File.Delete(cloudPath);
             bool deleteSucceeded = !File.Exists(cloudPath);
             Console.WriteLine($"Cloud copy hash: {(hashMatches ? "PASS" : "FAIL")}; copy back: {(roundTripMatches ? "PASS" : "FAIL")}; delete: {(deleteSucceeded ? "PASS" : "FAIL")}");
