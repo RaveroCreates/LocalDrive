@@ -6,6 +6,32 @@ if (args is ["--arena-crash-child", var childRoot, var childChunk, var childBoun
     return;
 }
 
+if (args is ["--profile-local-writes"])
+{
+    var profileRoot = Temp();
+    try
+    {
+        await using var store = await ArenaChunkStore.CreateAsync(new(profileRoot, 64L << 20, 1L << 30, 256 << 10));
+        var sector = new byte[4096];
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 300; i++)
+        {
+            sector[0] = (byte)i;
+            store.WriteWithinChunk(i % 8, 4096, sector);
+            store.FlushDurable();
+        }
+        var elapsed = timer.Elapsed.TotalMilliseconds;
+        var m = store.GetWriteMetrics();
+        Assert(m.Writes == 300 && m.OccupiedBytes == 8 * (256 << 10) && store.ReadChunk(3)[4096] == unchecked((byte)299), "profile data and accounting");
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { m.Writes, m.OccupiedBytes, elapsed,
+            copyMs = m.Copy.TotalMilliseconds, payloadAndFlushMs = m.DataIo.TotalMilliseconds,
+            walAndFlushMs = m.Journal.TotalMilliseconds, checkpointMs = m.Checkpoint.TotalMilliseconds,
+            flushMs = m.ExplicitFlush.TotalMilliseconds, allocatedBytes = store.AllocatedBytes }));
+    }
+    finally { Directory.Delete(profileRoot, true); }
+    return;
+}
+
 var suite = "core"; var chunks = new[] { 262144, 1048576, 4194304, 16777216 }; var largeArena = false;
 for (var i = 0; i < args.Length; i++) { if (args[i] == "--suite" && ++i < args.Length) suite = args[i]; else if (args[i] == "--chunks" && ++i < args.Length) chunks = args[i].Split(',').Select(int.Parse).ToArray(); else if (args[i] == "--arena-1g") largeArena = true; else throw new ArgumentException("Unsupported argument"); }
 if (suite is not ("core" or "recovery" or "arena" or "arena-store" or "all")) throw new ArgumentException("Unsupported suite");

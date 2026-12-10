@@ -5,12 +5,12 @@ using Spd;
 using Spd.Interop;
 
 if (args is not [var operation, var arenaPath, var volumeId, var logicalText, var budgetText] ||
-    operation is not ("create" or "open") || !Path.IsPathFullyQualified(arenaPath) ||
+    operation is not ("create" or "open" or "inspect") || !Path.IsPathFullyQualified(arenaPath) ||
     !Guid.TryParseExact(volumeId, "D", out var id) || id == Guid.Empty ||
     !long.TryParse(logicalText, NumberStyles.None, CultureInfo.InvariantCulture, out var logical) ||
     !long.TryParse(budgetText, NumberStyles.None, CultureInfo.InvariantCulture, out var budget))
 {
-    Console.Error.WriteLine("Usage: LocalDriveV2.WinSpd create|open ABSOLUTE_ARENA_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES");
+    Console.Error.WriteLine("Usage: LocalDriveV2.WinSpd create|open|inspect ABSOLUTE_ARENA_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES");
     return 2;
 }
 
@@ -19,6 +19,11 @@ try
     const int chunkBytes = 262144;
     var options = new BoundedArenaOptions(arenaPath, budget, logical, chunkBytes);
     await using var store = operation == "create" ? await ArenaChunkStore.CreateAsync(options) : await ArenaChunkStore.OpenAsync(options);
+    if (operation == "inspect")
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { reservedBytes = store.AllocatedBytes, occupiedChunkBytes = store.GetWriteMetrics().OccupiedBytes }));
+        return 0;
+    }
     var disk = new ArenaDisk(store, id, logical, chunkBytes);
     using var host = new StorageUnitHost(disk);
     int error = host.Start(null, 0);

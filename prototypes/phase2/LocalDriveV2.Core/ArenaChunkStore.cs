@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Security.Cryptography;
 
 namespace LocalDriveV2.Core;
@@ -25,6 +26,18 @@ public sealed class ArenaChunkStore : IAsyncDisposable
     private int _walNext;
     private bool _faulted;
     private bool _disposed;
+    private long _dataTicks, _journalTicks, _checkpointTicks, _copyTicks, _flushTicks, _writes;
+
+    public (long Writes, long OccupiedBytes, TimeSpan Copy, TimeSpan DataIo, TimeSpan Journal, TimeSpan Checkpoint, TimeSpan ExplicitFlush) GetWriteMetrics()
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            return (_writes, checked((long)_slots.Count * _arena.Layout.ChunkBytes), Stopwatch.GetElapsedTime(0, _copyTicks),
+                Stopwatch.GetElapsedTime(0, _dataTicks), Stopwatch.GetElapsedTime(0, _journalTicks),
+                Stopwatch.GetElapsedTime(0, _checkpointTicks), Stopwatch.GetElapsedTime(0, _flushTicks));
+        }
+    }
 
     private ArenaChunkStore(BoundedArena arena) => _arena = arena;
 
@@ -65,7 +78,9 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         }
     }
 
-    public long WriteChunk(long index, ReadOnlySpan<byte> data)
+    public long WriteChunk(long index, ReadOnlySpan<byte> data) => WriteChunk(index, data, null);
+
+    private long WriteChunk(long index, ReadOnlySpan<byte> data, byte[]? engineOwned)
     {
         lock (_gate)
         {
@@ -78,7 +93,9 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             var slot = 0L;
             while (_slots.Contains(slot)) slot++;
             var sequence = checked(_sequence + 1);
-            var owned = data.ToArray();
+            var copyStart = Stopwatch.GetTimestamp();
+            var owned = engineOwned ?? data.ToArray();
+            _copyTicks += Stopwatch.GetTimestamp() - copyStart;
             var hash = SHA256.HashData(owned);
             Span<byte> record = stackalloc byte[RecordBytes];
             PutLong(record, sequence);
@@ -89,13 +106,18 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             {
                 if (_walNext > BoundedArena.WalEpochBytes - RecordStride) PublishCheckpoint();
                 var offset = WalOffset(_generation) + _walNext;
+                var dataStart = Stopwatch.GetTimestamp();
                 _arena.WriteReserved(SlotOffset(slot), owned);
                 _arena.Flush();
+                _dataTicks += Stopwatch.GetTimestamp() - dataStart;
+                var journalStart = Stopwatch.GetTimestamp();
                 _arena.WriteReserved(offset, record[..^8]);
                 _arena.Flush();
                 OnWalBodyFlushed?.Invoke();
                 _arena.WriteReserved(offset + RecordBytes - 8, record[^8..]);
                 _arena.Flush();
+                _journalTicks += Stopwatch.GetTimestamp() - journalStart;
+                _writes++;
                 ApplyEntry(index, slot, hash);
                 _walNext += RecordStride;
                 _sequence = sequence;
@@ -117,8 +139,10 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         lock (_gate)
         {
             var data = ReadChunk(index);
+            var copyStart = Stopwatch.GetTimestamp();
             source.CopyTo(data.AsSpan(offset));
-            return WriteChunk(index, data);
+            _copyTicks += Stopwatch.GetTimestamp() - copyStart;
+            return WriteChunk(index, data, data);
         }
     }
 
@@ -127,8 +151,10 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         lock (_gate)
         {
             EnsureUsable();
+            var start = Stopwatch.GetTimestamp();
             try { _arena.Flush(); }
             catch { _faulted = true; throw; }
+            finally { _flushTicks += Stopwatch.GetTimestamp() - start; }
         }
     }
 
@@ -150,6 +176,7 @@ public sealed class ArenaChunkStore : IAsyncDisposable
 
     private void PublishCheckpoint()
     {
+        var start = Stopwatch.GetTimestamp();
         var generation = checked(_generation + 1);
         var checkpoint = new byte[12 + _map.Count * EntryBytes];
         PutLong(checkpoint, _sequence);
@@ -174,6 +201,7 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         PublishBoth(superblock);
         _generation = generation;
         _walNext = 0;
+        _checkpointTicks += Stopwatch.GetTimestamp() - start;
     }
 
     private void PublishBoth(ReadOnlySpan<byte> superblock)
