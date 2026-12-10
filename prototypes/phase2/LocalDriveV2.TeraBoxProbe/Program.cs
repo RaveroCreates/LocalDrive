@@ -15,12 +15,12 @@ internal static class Program
     private static void Main(string[] args)
     {
         if (args is [var executable, var mode, var arena, var run, var volume, var logical, var cache, var receipt] &&
-            mode is "--publish-arena" or "--restore-arena" && Path.IsPathFullyQualified(executable) && File.Exists(executable) &&
+            mode is "--publish-arena" or "--restore-arena" or "--serve-cloud" && Path.IsPathFullyQualified(executable) && File.Exists(executable) &&
             Path.IsPathFullyQualified(arena) && Guid.TryParseExact(run, "N", out _) && Guid.TryParseExact(volume, "N", out _) &&
             long.TryParse(logical, out long logicalBytes) && long.TryParse(cache, out long cacheBytes) && Path.IsPathFullyQualified(receipt))
         {
             var options = new BoundedArenaOptions(arena, cacheBytes, logicalBytes, 256 * 1024);
-            var operation = new ArenaOperation(options, receipt, mode == "--restore-arena");
+            var operation = new ArenaOperation(options, receipt, mode == "--restore-arena", mode == "--serve-cloud");
             new Application().Run(new SignInWindow(executable, true, [run, volume], operation));
             return;
         }
@@ -35,7 +35,7 @@ internal static class Program
     }
 }
 
-internal sealed record ArenaOperation(BoundedArenaOptions Options, string ReceiptPath, bool Restore);
+internal sealed record ArenaOperation(BoundedArenaOptions Options, string ReceiptPath, bool Restore, bool Serve);
 
 internal sealed class SignInWindow : Window
 {
@@ -71,7 +71,7 @@ internal sealed class SignInWindow : Window
         {
             _runId = existing[0];
             _volumeId = existing[1];
-            _upload.Content = arena switch { { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
+            _upload.Content = arena switch { { Serve: true } => "Serve read-only cloud disk", { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
         }
         Title = "TeraBox connection — LocalDrive V2";
         Width = 960;
@@ -293,13 +293,26 @@ internal sealed class SignInWindow : Window
         var transport = _transport!;
         var volume = Guid.ParseExact(_volumeId, "N");
         var ct = _closing.Token;
-        if (operation.Restore)
+        if (operation.Restore || operation.Serve)
         {
-            _status.Text = "Restoring verified cloud chunks into a fresh arena…";
+            _status.Text = operation.Serve ? "Loading cloud disk mapping only…" : "Restoring verified cloud chunks into a fresh arena…";
             await using var input = File.OpenRead(operation.ReceiptPath);
             if (input.Length is < 1 or > 4096) throw new StoreIntegrityException("Invalid trusted receipt size");
             var receipt = await JsonSerializer.DeserializeAsync<ContentObjectKey>(input, cancellationToken: ct)
                 ?? throw new StoreIntegrityException("No trusted receipt");
+            if (operation.Serve)
+            {
+                string pipeName = Guid.NewGuid().ToString("N");
+                await CloudBlockPipe.ServeAsync(pipeName, operation.Options, volume, receipt, transport, (count, bytes) =>
+                {
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_closed) _status.Text = $"Cloud pipe {pipeName}; data chunks {count}; data bytes {bytes}";
+                    });
+                }, ct);
+                if (!_closed) _status.Text += "; disconnected";
+                return;
+            }
             await ArenaCloudCheckpoint.RestoreAsync(operation.Options, volume, receipt, transport, ct);
             _status.Text = "Cloud checkpoint restored into a fresh arena. No drive was mounted automatically.";
             return;

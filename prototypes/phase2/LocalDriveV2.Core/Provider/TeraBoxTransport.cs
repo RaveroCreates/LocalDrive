@@ -74,6 +74,16 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
 
     public async Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
     {
+        try { return await ReadRangeOnceAsync(key, offset, length, ct).ConfigureAwait(false); }
+        catch (TeraBoxReadException error) when (error.Code is 30 or 31 or 32 && !ct.IsCancellationRequested)
+        {
+            // A new helper request resolves fresh metadata and signed links. Never replay an expired URL.
+            return await ReadRangeOnceAsync(key, offset, length, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<ReadOnlyMemory<byte>> ReadRangeOnceAsync(ContentObjectKey key, long offset, int length, CancellationToken ct)
+    {
         key.Validate(MaxChunk);
         if (offset < 0 || length <= 0 || offset > key.Length || length > MaxChunk || length > key.Length - offset) throw new ArgumentOutOfRangeException(nameof(length));
         var payload = BuildControl(key, offset, length);
@@ -219,7 +229,10 @@ public sealed class TeraBoxReadException(byte code, string? trace = null) : IOEx
     21 => "The fetched checkpoint object did not match its expected length or SHA-256.",
     32 => "The initial download returned HTTP 403 and the V1 fallback did not return a validated link.",
     _ => "The checkpoint object read failed. No file bytes were accepted."
-}) + (trace is null ? "" : " " + trace));
+}) + (trace is null ? "" : " " + trace))
+{
+    public byte Code { get; } = code;
+}
 
 public sealed class TeraBoxSignInException(byte code) : IOException(code switch
 {

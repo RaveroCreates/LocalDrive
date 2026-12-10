@@ -15,7 +15,7 @@
     "helper": "main.go",
     "helperSha256": "25943531896095ac7b7b8b870aee42e63ebb31af9c2d6b27d7c13de078ecebb7",
     "transport": "../LocalDriveV2.Core/Provider/TeraBoxTransport.cs",
-    "transportSha256": "e6fea76ebe07c5eac3bc39d3f4f39a67500a1860c3fa5f77dc097603a08c95a7",
+    "transportSha256": "c43f9e54d02564f09bc424a9b9a663c688649339893d00d5b803113bb1bd28e8",
     "v1Verifier": "login_v1.go",
     "v1VerifierSha256": "dfaf82534d485ec8f4382d161a6c85fa7628ac492f0c91cc464d61d41931bde9",
     "v1Overlay": "v1_login_overlay.go.txt",

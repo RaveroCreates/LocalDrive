@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product,[switch]$Restored)
+param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product,[switch]$Restored,[switch]$OnDemand)
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run in an elevated Windows PowerShell.' }
@@ -7,7 +7,8 @@ $cache = Join-Path $root '.pi\research-cache'
 $run = Join-Path $cache $Product
 $info = Get-Content -LiteralPath (Join-Path $run 'host.jsonl') -TotalCount 1 | ConvertFrom-Json
 $id = [guid]$info.volumeId
-$arena = Join-Path $run $(if ($Restored) { 'restored-arena' } else { 'arena' })
+if ($Restored -and $OnDemand) { throw 'Select one arena to dismount.' }
+$arena = Join-Path $run $(if ($OnDemand) { 'on-demand-cache' } elseif ($Restored) { 'restored-arena' } else { 'arena' })
 $exe = Join-Path $cache 'dotnet-10.0.405\dotnet.exe'
 $app = Join-Path $PSScriptRoot 'bin\Release\net10.0-windows\LocalDriveV2.WinSpd.dll'
 if ($info.productId -ne $Product -or $Product -ne ('LDV2-' + $id.ToString('N').Substring(0,10))) { throw 'Invalid test run identity.' }
@@ -35,7 +36,11 @@ public static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHa
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
 public static extern bool FlushFileBuffers(Microsoft.Win32.SafeHandles.SafeFileHandle handle);
 '@
-$handle = [LocalDriveVerification.StopVolume]::CreateFile("\\.\$($volume.DriveLetter):",3221225472,3,[IntPtr]::Zero,3,0,[IntPtr]::Zero)
+$access = if ($OnDemand) {
+    if (!$disk.IsReadOnly -or !$hosts[0].CommandLine.Contains(' cloud-read ')) { throw 'Expected an owned read-only cloud host.' }
+    [uint32]2147483648
+} else { [uint32]3221225472 }
+$handle = [LocalDriveVerification.StopVolume]::CreateFile("\\.\$($volume.DriveLetter):",$access,3,[IntPtr]::Zero,3,0,[IntPtr]::Zero)
 try {
     if ($handle.IsInvalid) { throw "Unable to open the disposable volume: Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
     $current = Get-OwnedDisk
@@ -43,7 +48,7 @@ try {
     if ($disk.Path -ne $current.Path -or $disk.UniqueId -ne $current.UniqueId -or $same.Count -ne 1 -or $process.HasExited) { throw 'Volume identity changed.' }
     $bytes = [uint32]0
     if (![LocalDriveVerification.StopVolume]::DeviceIoControl($handle,0x90018,[IntPtr]::Zero,0,[IntPtr]::Zero,0,[ref]$bytes,[IntPtr]::Zero)) { throw 'Unable to lock disposable volume; host was not stopped.' }
-    if (![LocalDriveVerification.StopVolume]::FlushFileBuffers($handle)) { throw 'Flush failed; host was not stopped.' }
+    if (!$OnDemand -and ![LocalDriveVerification.StopVolume]::FlushFileBuffers($handle)) { throw 'Flush failed; host was not stopped.' }
     if (![LocalDriveVerification.StopVolume]::DeviceIoControl($handle,0x90020,[IntPtr]::Zero,0,[IntPtr]::Zero,0,[ref]$bytes,[IntPtr]::Zero)) { throw 'Dismount failed; host was not stopped.' }
     $process.Kill()
     if (!$process.WaitForExit(5000)) { throw 'Dismounted host did not exit.' }

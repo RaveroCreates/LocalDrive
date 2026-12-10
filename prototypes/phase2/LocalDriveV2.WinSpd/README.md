@@ -1,6 +1,6 @@
 # LocalDrive V2 WinSpd volume
 
-The x64 host uses the existing WinSpd managed SDK and `ArenaChunkStore`. Windows owns the filesystem and ACLs. Writes return only after the engine flushes the slot and the WAL commit marker. WinSpd caching and UNMAP are disabled. A single 4 KiB sector per callback keeps each write within one atomic chunk commit; this is slow and must not be used to predict Steam performance. There is no cloud synchronization or clean-slot eviction in this host yet.
+The x64 host uses the existing WinSpd managed SDK and `ArenaChunkStore`. Windows owns the filesystem and ACLs. Writes return only after the engine flushes the slot and the WAL commit marker. WinSpd caching and UNMAP are disabled. A single 4 KiB sector per callback keeps each write within one atomic chunk commit; this is slow and must not be used to predict Steam performance. The host supports on-demand reads from a trusted TeraBox checkpoint in `cloud-read` mode. Continuous cloud writeback is not implemented.
 
 ## Reproduce locally
 
@@ -15,5 +15,17 @@ Use the signed WinSpd 2021 Beta 1.0.20357 release and an elevated Windows PowerS
 - The explicitly formatted volume's one 1 MiB write-through plus flush took 3,350.90 ms (~0.30 MiB/s). Readback plus hashing took 94.02 ms (~10.6 MiB/s); read caching was not controlled. These are local fixture timings, not steady-state or cloud benchmarks.
 - `LocalDriveV2.Tests --profile-local-writes` produced a local-engine sample of 300 single-sector writes: 2,760.43 ms elapsed, including 957.50 ms in payload write/flush, 934.24 ms in WAL write/flush, 40.41 ms in checkpoints, 20.42 ms in explicit flush, and 0.78 ms in measured byte copies. Timings are not exhaustive; the remainder includes read-modify-write, hashing and control work. This did not separately measure the driver callback or cloud sync. The sector update avoids copying its engine-owned chunk a second time; the durability barriers and on-disk format are unchanged. The arena recovery suite passed 66 assertions after that change.
 - No live TeraBox file read/write, cloud remount, clean-cache clearing, or Steam install was run. No changes to personal TeraBox files. The existing TeraBox helper has verified sign-in/root access but does not implement writable cloud storage or a durable root/restore protocol.
+
+## Read-only on-demand cloud mount
+
+Use the existing sign-in executable with `--serve-cloud NEW_CACHE_DIR RUN_ID VOLUME_ID LOGICAL_BYTES BUDGET_BYTES RECEIPT_PATH`. Open the authenticated files page, check the connection, then select **Serve read-only cloud disk**. That process downloads and verifies only the manifest initially. Run the WinSpd host elevated:
+
+```text
+LocalDriveV2.WinSpd cloud-read NEW_CACHE_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES PIPE_GUID ROOT_SHA256 ROOT_LENGTH SIGNIN_PID
+```
+
+The current-user-only pipe serves only digest keys from that manifest. The elevated host verifies the pipe owner's process ID. On a miss it verifies the full chunk before caching it and serving a sector. The fixed arena replaces a cache slot on collision; it never needs to hold the whole disk. Failed mapped reads propagate as I/O errors, not zeroes; genuine holes return zeroes. A refused download link can be re-resolved once, without retrying integrity failures. Use a fresh cache directory on each mount; the prior cache is not loaded.
+
+**Live check:** existing checkpoint, 2,124-byte manifest and 52 mapped chunks. Zero data chunks at startup. Windows mounted the disk read-only as native NTFS on `F:\`: 10 data chunks fetched through mount and volume setup, then 4 more during the 1 MiB fixture read. Total 14 chunks (3.50 MiB), excluding the manifest. File SHA-256 was `91EDB83A5CC73D795A57DAE8E87B623EB6F86F80A0209631B564624772993CC1`, matching the source. Cache arena reservation was 127.76 MiB, not 127.76 MiB downloaded. Safe dismount passed and both previous arenas were preserved. No full restore was run, and no live expiry was forced during this check.
 
 Vendor attribution: [WinSpd – Windows Storage Proxy Driver](https://github.com/winfsp/winspd), Copyright (C) Bill Zissimopoulos. No driver binary is included in this repository.

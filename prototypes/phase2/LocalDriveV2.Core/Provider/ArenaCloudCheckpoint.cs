@@ -75,6 +75,15 @@ public static class ArenaCloudCheckpoint
             throw new ArgumentException("Cloud checkpoints require a volume GUID and the existing 256 KiB block-engine geometry");
     }
 
+    public static (long Index, ContentObjectKey Key)[] ParseVerifiedMapping(ReadOnlySpan<byte> data, BoundedArenaOptions options, Guid volume, ContentObjectKey receipt)
+    {
+        CheckOptions(options, volume);
+        receipt.Validate(ObjectLimit);
+        if (data.Length != receipt.Length || !string.Equals(Convert.ToHexStringLower(SHA256.HashData(data)), receipt.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new StoreIntegrityException("Cloud checkpoint SHA-256 did not verify");
+        return Parse(data, options, volume);
+    }
+
     private static (long Index, ContentObjectKey Key)[] Parse(ReadOnlySpan<byte> data, BoundedArenaOptions options, Guid volume)
     {
         if (data.Length < HeaderBytes || BinaryPrimitives.ReadUInt32LittleEndian(data) != Magic || new Guid(data.Slice(4, 16)) != volume ||
