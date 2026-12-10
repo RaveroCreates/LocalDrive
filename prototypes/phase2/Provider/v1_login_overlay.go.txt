@@ -3,9 +3,16 @@ package terabox
 
 import (
 	"context"
+	"crypto/md5" // Required by the provider's multipart protocol; local integrity uses SHA-256.
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"path"
+	"time"
 
+	"github.com/rclone/rclone/backend/terabox/api"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/lib/rest"
 )
@@ -37,4 +44,106 @@ func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, coo
 		}
 	}
 	return nil
+}
+
+// LocalDrivePutVerified uses the pinned V1 multipart calls with one part and no
+// overwrite. Its caller confines all requests and credential destinations.
+func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly bool, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool) byte {
+	if config.SetConfigPath("") != nil {
+		return 10
+	}
+	opt := &Options{Cookie: valuedCookie(cookie), Domain: origin, UploadThreads: 1}
+	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: opt, client: rest.NewClient(client), jsToken: sessionToken}
+	if !verifyOnly {
+		volume := path.Dir(target)
+		run := path.Dir(volume)
+		for _, dir := range []string{run, volume} {
+			if err := f.Mkdir(ctx, dir); err != nil {
+				return 11
+			}
+		}
+	}
+	_, err := f.apiItemInfo(ctx, target, true)
+	if err != nil {
+		if verifyOnly {
+			return 19
+		}
+		if !api.ErrIsNum(err, -9) {
+			return 12
+		}
+		if err = f.apiFileLocateUpload(ctx); err != nil {
+			return 13
+		}
+		if !approveUploadHost(f.uploadHost) {
+			return 14
+		}
+		if f.jsToken == "" && f.apiJsToken(ctx) != nil {
+			return 15
+		}
+		stamp := time.Now().UTC()
+		pending, err := f._apiFileUploadPrecreate(ctx, target, int64(len(payload)), stamp)
+		if err != nil || pending.Type == 2 || pending.UploadID == "" {
+			return 16
+		}
+		checksum := fmt.Sprintf("%x", md5.Sum(payload))
+		part, err := f._apiFileUploadChunk(ctx, target, pending.UploadID, 0, int64(len(payload)), payload, nil)
+		if err != nil || part.MD5 != checksum {
+			return 17
+		}
+		created, err := f._apiFileUploadCreate(ctx, target, pending.UploadID, int64(len(payload)), stamp, []string{checksum}, 0)
+		if err != nil || decodeMD5(created.MD5) != checksum {
+			return 18
+		}
+	}
+	data, status := localDriveGet(ctx, f, target, len(payload), allowDownload, downloadDenied)
+	if status != 0 {
+		return status
+	}
+	if sha256.Sum256(data) != sha256.Sum256(payload) {
+		return 21
+	}
+	return 0
+}
+
+func LocalDriveGet(ctx context.Context, client *http.Client, origin, cookie, target, token string, size int, allowDownload func(string) bool, downloadDenied func() bool) ([]byte, byte) {
+	if config.SetConfigPath("") != nil {
+		return nil, 10
+	}
+	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: &Options{Cookie: valuedCookie(cookie), Domain: origin}, client: rest.NewClient(client), jsToken: token}
+	return localDriveGet(ctx, f, target, size, allowDownload, downloadDenied)
+}
+
+func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDownload func(string) bool, downloadDenied func() bool) ([]byte, byte) {
+	item, err := f.apiItemInfo(ctx, target, true)
+	if err != nil || item.Path != target || item.Isdir != 0 || item.Size != int64(size) {
+		return nil, 19
+	}
+	link := item.DownloadLink
+	if !allowDownload(link) {
+		return nil, 22
+	}
+	object := &Object{fs: f, remote: target, id: item.ID, size: item.Size, downloadLink: link}
+	body, err := object.Open(ctx)
+	if err != nil && downloadDenied() {
+		// Ask the pinned V1 signed-download API for this exact fs_id, not a replay of the refused URL.
+		alternative, signErr := f.apiDownloadLink(ctx, item.ID)
+		if signErr != nil || alternative.FileInfo.Size != item.Size || len(alternative.DownloadLink) != 1 ||
+			alternative.DownloadLink[0].ID != fmt.Sprint(item.ID) {
+			return nil, 32
+		}
+		if !allowDownload(alternative.DownloadLink[0].URL) {
+			return nil, 22
+		}
+		object.downloadLink = alternative.DownloadLink[0].URL
+		body, err = object.Open(ctx)
+	}
+	if err != nil {
+		return nil, 20
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, int64(size)+1))
+	if err != nil || len(data) != size {
+		return nil, 21
+	}
+	return data, 0
 }

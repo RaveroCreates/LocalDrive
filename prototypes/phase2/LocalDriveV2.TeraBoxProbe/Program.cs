@@ -14,15 +14,28 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        if (args.Length is < 1 or > 2 || !Path.IsPathFullyQualified(args[0]) || !File.Exists(args[0]) ||
-            (args.Length == 2 && (!Path.IsPathFullyQualified(args[1]) || !Directory.Exists(args[1]))))
+        if (args is [var executable, var mode, var arena, var run, var volume, var logical, var cache, var receipt] &&
+            mode is "--publish-arena" or "--restore-arena" && Path.IsPathFullyQualified(executable) && File.Exists(executable) &&
+            Path.IsPathFullyQualified(arena) && Guid.TryParseExact(run, "N", out _) && Guid.TryParseExact(volume, "N", out _) &&
+            long.TryParse(logical, out long logicalBytes) && long.TryParse(cache, out long cacheBytes) && Path.IsPathFullyQualified(receipt))
+        {
+            var options = new BoundedArenaOptions(arena, cacheBytes, logicalBytes, 256 * 1024);
+            var operation = new ArenaOperation(options, receipt, mode == "--restore-arena");
+            new Application().Run(new SignInWindow(executable, true, [run, volume], operation));
+            return;
+        }
+        if (args.Length is not (1 or 2 or 4) || !Path.IsPathFullyQualified(args[0]) || !File.Exists(args[0]) ||
+            (args.Length > 1 && args[1] != "--binary-io") ||
+            (args.Length == 4 && (!Guid.TryParseExact(args[2], "N", out _) || !Guid.TryParseExact(args[3], "N", out _))))
         {
             MessageBox.Show("Launch this window with the absolute path to the locally built TeraBox helper.", "TeraBox sign-in");
             return;
         }
-        new Application().Run(new SignInWindow(args[0], args.Length == 2 ? args[1] : null));
+        new Application().Run(new SignInWindow(args[0], args.Length > 1, args.Length == 4 ? args[2..] : null));
     }
 }
+
+internal sealed record ArenaOperation(BoundedArenaOptions Options, string ReceiptPath, bool Restore);
 
 internal sealed class SignInWindow : Window
 {
@@ -39,17 +52,27 @@ internal sealed class SignInWindow : Window
     private readonly TextBlock _remoteKey = new() { Margin = new Thickness(16, 2, 16, 2), TextWrapping = TextWrapping.Wrap };
     private readonly CancellationTokenSource _closing = new();
     private readonly string _helper;
-    private readonly string? _fixtureDirectory;
+    private readonly bool _binaryIo;
+    private readonly bool _verifyOnly;
+    private readonly ArenaOperation? _arena;
     private string FixtureName => $"{_runId}-{FixtureHash}-{FixtureLength}";
     private readonly string _runId = Guid.NewGuid().ToString("N");
     private readonly string _volumeId = Guid.NewGuid().ToString("N");
     private TeraBoxTransport? _transport;
     private bool _closed;
 
-    internal SignInWindow(string helper, string? fixtureDirectory)
+    internal SignInWindow(string helper, bool binaryIo, string[]? existing, ArenaOperation? arena = null)
     {
         _helper = helper;
-        _fixtureDirectory = fixtureDirectory;
+        _binaryIo = binaryIo;
+        _verifyOnly = existing is not null;
+        _arena = arena;
+        if (existing is not null)
+        {
+            _runId = existing[0];
+            _volumeId = existing[1];
+            _upload.Content = arena switch { { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
+        }
         Title = "TeraBox connection — LocalDrive V2";
         Width = 960;
         Height = 720;
@@ -74,7 +97,7 @@ internal sealed class SignInWindow : Window
         layout.Children.Add(_remoteKey);
         layout.Children.Add(_read);
         layout.Children.Add(_files);
-        if (_fixtureDirectory is not null) layout.Children.Add(_upload);
+        if (_binaryIo) layout.Children.Add(_upload);
         layout.Children.Add(_connect);
         layout.Children.Add(_browser);
         UpdateRemoteKey();
@@ -117,6 +140,7 @@ internal sealed class SignInWindow : Window
                 else if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                     _status.Text = "TeraBox could not load. Check your connection and reopen this window.";
                 _connect.IsEnabled = e.IsSuccess;
+                if (_binaryIo) _files.IsEnabled = e.IsSuccess;
             };
             web.Navigate(Origin + "/login");
         }
@@ -192,7 +216,7 @@ internal sealed class SignInWindow : Window
                 _status.Text = "Return to the TeraBox page after signing in, then check the connection again.";
                 return;
             }
-            var candidate = await ReadSessionAsync(web);
+            var candidate = await ReadSessionAsync(web, _binaryIo);
             if (_closed) return;
             if (candidate is null)
             {
@@ -201,11 +225,20 @@ internal sealed class SignInWindow : Window
             }
             _status.Text = "Checking your TeraBox session…";
             var (origin, cookies) = candidate.Value;
-            var transport = await TeraBoxTransport.StartAsync(_helper, _runId, _volumeId, origin, cookies, _closing.Token, disposableFixture: true);
+            string? uploadToken = null;
+            if (_binaryIo && Uri.TryCreate(web.Source, UriKind.Absolute, out var page) &&
+                page.GetLeftPart(UriPartial.Authority) == origin && page.AbsolutePath is "/main" or "/disk")
+            {
+                // Tokens stay in the local WebView-to-helper path, never in UI or logs.
+                var value = await web.ExecuteScriptAsync("typeof window.jsToken === 'string' && window.jsToken.length <= 2048 ? window.jsToken : null");
+                if (string.Equals(web.Source, page.AbsoluteUri, StringComparison.Ordinal)) uploadToken = JsonSerializer.Deserialize<string>(value);
+            }
+            var transport = await TeraBoxTransport.StartAsync(_helper, _runId, _volumeId, origin, cookies, _closing.Token,
+                disposableFixture: !_binaryIo, uploadToken: uploadToken);
             if (_closed) { await transport.DisposeAsync(); return; }
             _transport = transport;
             _status.Text = "TeraBox accepted this session and verified top-level folder access. No file was read and no drive was mounted.";
-            _read.IsEnabled = true;
+            _read.IsEnabled = !_binaryIo;
             _files.IsEnabled = true;
             _upload.IsEnabled = true;
         }
@@ -221,72 +254,63 @@ internal sealed class SignInWindow : Window
 
     private void UpdateRemoteKey()
     {
-        _remoteKey.Text = $"Disposable test object: /LocalDriveV2Research/{FixtureName}";
+        _remoteKey.Text = _arena is null ? $"Disposable test object: /LocalDriveV2Research/{FixtureName}"
+            : $"Cloud checkpoint: /LocalDriveV2Research/{_runId}/{_volumeId}/";
     }
 
     private async Task UploadFixtureAsync()
     {
         _upload.IsEnabled = false;
-        if (_transport is null || _fixtureDirectory is null) return;
+        _read.IsEnabled = false;
+        if (_transport is null) return;
         try
         {
-            var web = _browser.CoreWebView2;
-            if (!IsTrustedPage(web.Source)) throw new IOException("Not a TeraBox page");
-            const string check = """
-                (() => {
-                  const candidate = new URL(location.href);
-                  const hash = candidate.hash.includes('?') ? new URLSearchParams(candidate.hash.split('?')[1]) : null;
-                  const path = candidate.searchParams.get('path') || hash?.get('path');
-                  if (path !== null && path !== undefined) return path === '/LocalDriveV2Research';
-                  const crumbs = [...document.querySelectorAll('.wp-s-pan-file-main__nav-item-title')]
-                    .map(el => el.textContent.trim()).filter(Boolean);
-                  return (crumbs.length === 1 && crumbs[0] === 'LocalDriveV2Research') ||
-                    (crumbs.length === 2 && crumbs[0] === 'All Files' && crumbs[1] === 'LocalDriveV2Research');
-                })()
-                """;
-            if (await web.ExecuteScriptAsync(check) != "true")
+            if (_arena is not null)
             {
-                _status.Text = "No upload: the web address did not prove the exact disposable folder.";
+                await RunArenaOperationAsync(_arena);
                 return;
             }
-            const string locateUploadInput = """
-                (() => {
-                  const buttons = [...document.querySelectorAll('button.nd-file-list-toolbar-action-item')]
-                    .filter(el => el.textContent.trim() === 'Upload');
-                  if (buttons.length !== 1) return false;
-                  for (let host = buttons[0].parentElement, i = 0; host && i < 4; host = host.parentElement, i++) {
-                    const inputs = host.querySelectorAll('input[type=file]:not([webkitdirectory]):not([directory]):not([disabled])');
-                    if (inputs.length === 0) continue;
-                    if (inputs.length !== 1) return false;
-                    inputs[0].setAttribute('data-localdrive-fixture-input', 'true');
-                    return true;
-                  }
-                  return false;
-                })()
-                """;
-            if (await web.ExecuteScriptAsync(locateUploadInput) != "true")
-            {
-                _status.Text = "No upload: the page did not expose a unique file field attached to its Upload button.";
-                return;
-            }
-            using var doc = JsonDocument.Parse(await web.CallDevToolsProtocolMethodAsync("DOM.getDocument", "{}"));
-            var rootId = doc.RootElement.GetProperty("root").GetProperty("nodeId").GetInt32();
-            var selector = JsonSerializer.Serialize(new { nodeId = rootId, selector = "input[type=file][data-localdrive-fixture-input=true]" });
-            using var inputs = JsonDocument.Parse(await web.CallDevToolsProtocolMethodAsync("DOM.querySelectorAll", selector));
-            var nodes = inputs.RootElement.GetProperty("nodeIds");
-            if (nodes.GetArrayLength() != 1)
-            {
-                _status.Text = "No upload: the official page did not expose one unambiguous file-upload field.";
-                return;
-            }
-            // Recheck destination after asynchronous browser calls before selecting a file.
-            if (!IsTrustedPage(web.Source) || await web.ExecuteScriptAsync(check) != "true") return;
-            var file = Path.Combine(_fixtureDirectory, FixtureName);
-            using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None)) output.Write("abc"u8);
-            await web.CallDevToolsProtocolMethodAsync("DOM.setFileInputFiles", JsonSerializer.Serialize(new { nodeId = nodes[0].GetInt32(), files = new[] { file } }));
-            _status.Text = "Submitted the three-byte fixture to the official upload field. Upload completion is not yet verified.";
+            var payload = new byte[64 * 1024];
+            new Random(417).NextBytes(payload);
+            string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+            var key = new ContentObjectKey(digest, payload.Length);
+            _remoteKey.Text = $"Disposable binary object: /LocalDriveV2Research/{_runId}/{_volumeId}/{digest}-{payload.Length}";
+            _status.Text = _verifyOnly ? "Verifying the existing 64 KiB V1 object without writing…" : "Uploading and verifying one 64 KiB binary object through the V1 backend…";
+            if (_verifyOnly) await _transport.VerifyUploadedAsync(key, payload, _closing.Token);
+            else await _transport.PutAsync(key, payload, _closing.Token);
+            _status.Text = $"Independent V1 readback verified: {payload.Length} bytes, SHA-256 {digest}.";
         }
-        catch (Exception) { if (!_closed) _status.Text = "The local upload operation did not verify successful submission."; }
+        catch (TeraBoxWriteException e) { if (!_closed) _status.Text = e.Message; }
+        catch (TeraBoxReadException e) { if (!_closed) _status.Text = e.Message; }
+        catch (StoreIntegrityException) { if (!_closed) _status.Text = "The cloud checkpoint or a chunk failed integrity verification."; }
+        catch (IOException) { if (!_closed) _status.Text = "Arena or receipt I/O failed. No successful restore was reported."; }
+        catch (OperationCanceledException) { if (!_closed) _status.Text = "Binary transfer timed out or canceled; no verification receipt."; }
+        catch (Exception) { if (!_closed) _status.Text = "The bounded V1 transfer did not produce a verification receipt."; }
+    }
+
+    private async Task RunArenaOperationAsync(ArenaOperation operation)
+    {
+        var transport = _transport!;
+        var volume = Guid.ParseExact(_volumeId, "N");
+        var ct = _closing.Token;
+        if (operation.Restore)
+        {
+            _status.Text = "Restoring verified cloud chunks into a fresh arena…";
+            await using var input = File.OpenRead(operation.ReceiptPath);
+            if (input.Length is < 1 or > 4096) throw new StoreIntegrityException("Invalid trusted receipt size");
+            var receipt = await JsonSerializer.DeserializeAsync<ContentObjectKey>(input, cancellationToken: ct)
+                ?? throw new StoreIntegrityException("No trusted receipt");
+            await ArenaCloudCheckpoint.RestoreAsync(operation.Options, volume, receipt, transport, ct);
+            _status.Text = "Cloud checkpoint restored into a fresh arena. No drive was mounted automatically.";
+            return;
+        }
+        if (File.Exists(operation.ReceiptPath)) throw new IOException("The receipt file already exists");
+        _status.Text = "Uploading occupied chunks of the unmounted arena…";
+        var result = await ArenaCloudCheckpoint.PublishAsync(operation.Options, volume, transport, ct);
+        await using var output = new FileStream(operation.ReceiptPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await JsonSerializer.SerializeAsync(output, result, cancellationToken: ct);
+        output.Flush(flushToDisk: true);
+        _status.Text = "Cloud checkpoint published. Its SHA-256 receipt was saved locally; the arena was not cleared.";
     }
 
     private async Task ReadFixtureAsync()
@@ -307,7 +331,7 @@ internal sealed class SignInWindow : Window
         catch (Exception) { if (!_closed) _status.Text = "Read refused or failed safely; no file bytes were accepted."; }
     }
 
-    private static async Task<(string Origin, Dictionary<string, Dictionary<string, string>> Cookies)?> ReadSessionAsync(CoreWebView2 web)
+    private static async Task<(string Origin, Dictionary<string, Dictionary<string, string>> Cookies)?> ReadSessionAsync(CoreWebView2 web, bool binaryIo)
     {
         var current = new Uri(web.Source);
         string[] regional = ["https://www.1024terabox.com", "https://1024terabox.com"];
@@ -320,7 +344,9 @@ internal sealed class SignInWindow : Window
         foreach (string origin in origins.Distinct(StringComparer.Ordinal).Where(TeraBoxTransport.IsSupportedOrigin))
         {
             var routes = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (string path in new[] { "/api/check/login", "/api/list", "/", "/api/filemetas" })
+            foreach (string path in binaryIo
+                ? new[] { "/api/check/login", "/api/list", "/", "/api/filemetas", "/api/create", "/api/precreate", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2", "/api/home/info", "/api/download" }
+                : new[] { "/api/check/login", "/api/list", "/", "/api/filemetas" })
             {
                 var cookies = await web.CookieManager.GetCookiesAsync(origin + path);
                 var valid = cookies.Where(c => (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) &&
@@ -329,6 +355,24 @@ internal sealed class SignInWindow : Window
             }
             if (routes.Count > 0) headers.Add(origin, routes);
             if (routes.ContainsKey("/api/check/login")) selected ??= origin;
+        }
+        if (binaryIo && selected is not null)
+        {
+            string origin = TeraBoxTransport.UploadOrigin;
+            string route = TeraBoxTransport.UploadRoute;
+            var cookies = await web.CookieManager.GetCookiesAsync(origin + route);
+            var valid = cookies.Where(c => (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) &&
+                !string.IsNullOrWhiteSpace(c.Value)).DistinctBy(c => c.Name).ToArray();
+            if (valid.Any(c => c.Name == "ndus"))
+                headers.Add(origin, new(StringComparer.Ordinal) { [route] = string.Join("; ", valid.Select(c => c.Name + "=" + c.Value)) });
+            foreach (var downloadOrigin in new[] { TeraBoxTransport.DownloadOrigin, TeraBoxTransport.RegionalDownloadOrigin, TeraBoxTransport.RegionalDeliveryOrigin })
+            {
+                var download = (await web.CookieManager.GetCookiesAsync(downloadOrigin + "/"))
+                    .Where(c => c.Path == "/" && (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) &&
+                        !string.IsNullOrWhiteSpace(c.Value)).DistinctBy(c => c.Name).ToArray();
+                if (download.Length > 0)
+                    headers.Add(downloadOrigin, new(StringComparer.Ordinal) { ["/"] = string.Join("; ", download.Select(c => c.Name + "=" + c.Value)) });
+            }
         }
         return selected is null ? null : (selected, headers);
     }

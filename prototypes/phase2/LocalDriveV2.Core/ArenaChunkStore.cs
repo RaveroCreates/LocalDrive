@@ -44,24 +44,33 @@ public sealed class ArenaChunkStore : IAsyncDisposable
     internal Action? OnWalBodyFlushed { get; set; }
     internal Action? OnFirstSuperblockFlushed { get; set; }
 
-    public static async Task<ArenaChunkStore> CreateAsync(BoundedArenaOptions options)
+    public static async Task<ArenaChunkStore> CreateAsync(BoundedArenaOptions options, CancellationToken cancellationToken = default)
     {
         ValidateLayout(options);
-        var store = new ArenaChunkStore(await BoundedArena.CreateAsync(options).ConfigureAwait(false));
+        var store = new ArenaChunkStore(await BoundedArena.CreateAsync(options, cancellationToken).ConfigureAwait(false));
         try { store.Checkpoint(); return store; }
         catch { await store.DisposeAsync().ConfigureAwait(false); throw; }
     }
 
-    public static async Task<ArenaChunkStore> OpenAsync(BoundedArenaOptions options)
+    public static async Task<ArenaChunkStore> OpenAsync(BoundedArenaOptions options, CancellationToken cancellationToken = default)
     {
         ValidateLayout(options);
-        var store = new ArenaChunkStore(await BoundedArena.OpenAsync(options).ConfigureAwait(false));
+        var store = new ArenaChunkStore(await BoundedArena.OpenAsync(options, cancellationToken).ConfigureAwait(false));
         try { store.Recover(); return store; }
         catch { await store.DisposeAsync().ConfigureAwait(false); throw; }
     }
 
     public long Sequence { get { lock (_gate) { EnsureUsable(); return _sequence; } } }
     public long AllocatedBytes { get { lock (_gate) { EnsureUsable(); return _arena.RequeryAllocation().AllocatedBytes; } } }
+
+    internal (long Index, string Hash)[] GetMappedChunks()
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            return _map.OrderBy(entry => entry.Key).Select(entry => (entry.Key, Convert.ToHexStringLower(entry.Value.Hash))).ToArray();
+        }
+    }
 
     public byte[] ReadChunk(long index)
     {

@@ -9,6 +9,11 @@ namespace LocalDriveV2.Core.Provider;
 public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
 {
     private const int ProtocolVersion = 2, MaxControl = 64 * 1024, MaxChunk = 16 * 1024 * 1024;
+    public const string DownloadOrigin = "https://dm-d.terabox.com";
+    public const string RegionalDeliveryOrigin = "https://kul-ddata.1024terabox.com";
+    public const string RegionalDownloadOrigin = "https://dm-d.1024terabox.com";
+    public const string UploadOrigin = "https://kul-cdata.1024terabox.com";
+    public const string UploadRoute = "/rest/2.0/pcs/superfile2";
     public static bool IsSupportedOrigin(string origin) => origin is "https://www.terabox.com" or "https://terabox.com"
         or "https://www.1024terabox.com" or "https://1024terabox.com" or "https://dm.1024terabox.com";
     private readonly Process _helper;
@@ -26,7 +31,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
     }
 
     public static async Task<TeraBoxTransport> StartAsync(string helperPath, string runId, string volumeId,
-        string domain, IReadOnlyDictionary<string, Dictionary<string, string>> cookies, CancellationToken ct = default, bool disposableFixture = false)
+        string domain, IReadOnlyDictionary<string, Dictionary<string, string>> cookies, CancellationToken ct = default, bool disposableFixture = false, string? uploadToken = null)
     {
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(helperPath) || !Path.IsPathFullyQualified(helperPath) ||
@@ -35,15 +40,17 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         new ObjectOwnership(runId, volumeId, "init").Validate();
         if (!IsSupportedOrigin(domain))
             throw new ArgumentException("Only an approved TeraBox HTTPS origin is allowed", nameof(domain));
-        if (cookies.Count > 5 || !cookies.TryGetValue(domain, out var first) || !first.ContainsKey("/api/check/login"))
+        if (cookies.Count > 9 || !cookies.TryGetValue(domain, out var first) || !first.ContainsKey("/api/check/login"))
             throw new ArgumentException("No credentials were captured for the selected TeraBox API route", nameof(cookies));
         foreach (var (origin, routes) in cookies)
         {
-            if (!IsSupportedOrigin(origin) || routes.Any(entry => entry.Key is not ("/" or "/api/check/login" or "/api/list" or "/api/filemetas") ||
+            if ((!IsSupportedOrigin(origin) && origin != UploadOrigin && origin is not (DownloadOrigin or RegionalDownloadOrigin or RegionalDeliveryOrigin)) ||
+                (origin is DownloadOrigin or RegionalDownloadOrigin or RegionalDeliveryOrigin && routes.Keys.Any(path => path != "/")) ||
+                (origin == UploadOrigin && routes.Keys.Any(path => path != UploadRoute)) || routes.Any(entry => entry.Key is not ("/" or "/api/check/login" or "/api/list" or "/api/filemetas" or "/api/create" or "/api/precreate" or "/rest/2.0/pcs/file" or "/rest/2.0/pcs/superfile2" or "/api/home/info" or "/api/download") ||
                 string.IsNullOrEmpty(entry.Value) || System.Text.Encoding.UTF8.GetByteCount(entry.Value) > 8192 || entry.Value.Any(char.IsControl)))
                 throw new ArgumentException("Invalid local credential scope or format", nameof(cookies));
         }
-        var init = JsonSerializer.SerializeToUtf8Bytes(new { runId, volumeId, origin = domain, cookies, disposableFixture });
+        var init = JsonSerializer.SerializeToUtf8Bytes(new { runId, volumeId, origin = domain, cookies, disposableFixture, uploadToken });
         try
         {
             if (init.Length > MaxControl) throw new ArgumentOutOfRangeException(nameof(cookies));
@@ -78,8 +85,33 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         return response.AsMemory(9);
     }
 
-    public Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default) =>
-        throw new NotSupportedException("TeraBox transport is read-only; put is deliberately disabled");
+    public Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default) => TransferAsync(3, key, content, ct);
+
+    public Task VerifyUploadedAsync(ContentObjectKey key, ReadOnlyMemory<byte> expected, CancellationToken ct = default) => TransferAsync(5, key, expected, ct);
+
+    private async Task TransferAsync(byte op, ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct)
+    {
+        key.Validate(256 * 1024);
+        if (content.Length != key.Length || !string.Equals(Convert.ToHexString(SHA256.HashData(content.Span)), key.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Upload bytes do not match the content key", nameof(content));
+        var request = new byte[64 + content.Length];
+        System.Text.Encoding.ASCII.GetBytes(key.Sha256.ToLowerInvariant(), request);
+        content.CopyTo(request.AsMemory(64));
+        var reply = await RoundTripAsync(op, request, 768, ct).ConfigureAwait(false);
+        if (reply.Length > 1 && reply[0] is 29 or 33)
+        {
+            string trace = System.Text.Encoding.ASCII.GetString(reply.AsSpan(1));
+            if (trace.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '/' or '[' or ']' or ' ' or ';' or '>'))
+                throw new TeraBoxWriteException(reply[0], trace);
+        }
+        if (reply.Length > 1 && reply[0] is 14 or 22)
+        {
+            string host = System.Text.Encoding.ASCII.GetString(reply.AsSpan(1));
+            if (Uri.CheckHostName(host) == UriHostNameType.Dns && host.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-'))
+                throw new TeraBoxWriteException(reply[0], host);
+        }
+        if (reply.Length != 1 || reply[0] != 0) throw new TeraBoxWriteException(reply.Length == 1 ? reply[0] : (byte)0);
+    }
 
     public Task DeleteUnreferencedAsync(ContentObjectKey key, ObjectOwnership ownership, CancellationToken ct = default) =>
         throw new NotSupportedException("TeraBox transport is read-only; delete is deliberately disabled");
@@ -107,7 +139,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
 
     private async Task SendAsync(byte type, byte[] payload, uint requestId, CancellationToken ct)
     {
-        if (payload.Length > MaxControl) throw new ArgumentOutOfRangeException(nameof(payload));
+        if (payload.Length > (type is 3 or 5 ? 256 * 1024 + 64 : MaxControl)) throw new ArgumentOutOfRangeException(nameof(payload));
         var header = new byte[16];
         BinaryPrimitives.WriteUInt32LittleEndian(header, 0x3156424C); BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(4), ProtocolVersion);
         header[6] = type; BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), (uint)payload.Length);
@@ -144,6 +176,34 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         finally { _admission.Release(); }
     }
 }
+
+public sealed class TeraBoxWriteException(byte code, string? host = null) : IOException(code switch
+{
+    11 => "TeraBox did not create or confirm the disposable directory.",
+    12 => "TeraBox refused the exact pre-upload metadata lookup.",
+    13 => "TeraBox locateupload failed before object submission.",
+    14 => $"V1 returned a transfer host outside the approved same-origin policy{(host is null ? "" : ": " + host)}. No credentials were forwarded.",
+    15 => "The V1 backend did not obtain its upload token.",
+    16 => "TeraBox did not precreate the binary object.",
+    17 => "TeraBox rejected the upload part or returned a different MD5.",
+    18 => "TeraBox did not finish immutable object creation with the expected MD5.",
+    19 => "TeraBox did not return exact metadata after object creation.",
+    20 => "The V1 backend could not open the uploaded object for readback.",
+    21 => "The uploaded object failed readback length or SHA-256 verification.",
+    22 => $"The V1 backend returned an unapproved download URL{(host is null ? "" : ": " + host)}. No download was attempted.",
+    23 => "The V1 backend tried a route outside the transfer policy.",
+    24 => "The browser provided no matching cookie for a required transfer route.",
+    25 => "The V1 backend could not reach a required transfer route.",
+    26 => "The V1 backend exceeded the transfer request budget.",
+    27 => "TeraBox refused a required transfer route (HTTP 403).",
+    28 => "TeraBox rate-limited a required transfer route (HTTP 429).",
+    29 => "The V1 upload-token page redirected outside the approved HTTPS routes." + (host is null ? "" : " " + host),
+    30 => "The approved download host refused the signed link (HTTP 403); the browser had no matching download cookie.",
+    31 => "The approved download host refused the signed link (HTTP 403) even with its own browser cookie.",
+    32 => "The initial download returned HTTP 403, and V1's signed-download API did not issue a validated link for the exact object.",
+    33 => "The signed download returned an unsupported response. " + host,
+    _ => "The helper refused the binary upload request."
+});
 
 public sealed class TeraBoxReadException(byte code) : IOException(code switch
 {

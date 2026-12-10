@@ -19,6 +19,16 @@ import (
 
 const maxObject = 16 * 1024 * 1024
 const maxControl = 64 * 1024
+const maxUpload = 256 * 1024
+const approvedUploadOrigin = "https://kul-cdata.1024terabox.com"
+const approvedDownloadOrigin = "https://dm-d.terabox.com"
+const approvedRegionalDownloadOrigin = "https://dm-d.1024terabox.com"
+const approvedRegionalDeliveryOrigin = "https://kul-ddata.1024terabox.com"
+
+func approvedDownload(origin string) bool {
+	return origin == approvedDownloadOrigin || origin == approvedRegionalDownloadOrigin || origin == approvedRegionalDeliveryOrigin
+}
+
 const protocolVersion = 2
 const magic = 0x3156424c
 const maxTransfer = 512 * 1024 * 1024
@@ -76,6 +86,9 @@ type helper struct {
 	charged             int64
 	initialized         bool
 	disposableFixture   bool
+	transferHost        string
+	transferTrace       string
+	uploadToken         string
 }
 
 func run() error {
@@ -100,7 +113,11 @@ func run() error {
 			reply = h.initialize(payload)
 		case 2:
 			reply = h.read(payload)
-		case 3, 4:
+		case 3:
+			reply = h.put(payload, false)
+		case 5:
+			reply = h.put(payload, true)
+		case 4:
 			reply = []byte{1}
 		default:
 			reply = []byte{1}
@@ -117,6 +134,7 @@ type initRequest struct {
 	Origin            string                       `json:"origin"`
 	Cookies           map[string]map[string]string `json:"cookies"`
 	DisposableFixture bool                         `json:"disposableFixture"`
+	UploadToken       string                       `json:"uploadToken"`
 }
 
 func approvedOrigin(origin string) bool {
@@ -130,16 +148,19 @@ func approvedOrigin(origin string) bool {
 func (h *helper) initialize(p []byte) []byte {
 	var init initRequest
 	if h.initialized || len(p) > maxControl || json.Unmarshal(p, &init) != nil || !safePart(init.RunID) ||
-		!safePart(init.VolumeID) || !approvedOrigin(init.Origin) || len(init.Cookies) > 5 {
+		!safePart(init.VolumeID) || !approvedOrigin(init.Origin) || len(init.Cookies) > 9 {
 		return []byte{byte(loginInvalid)}
 	}
 	for origin, routes := range init.Cookies {
-		if !approvedOrigin(origin) {
+		if !approvedOrigin(origin) && origin != approvedUploadOrigin && !approvedDownload(origin) {
 			return []byte{byte(loginInvalid)}
 		}
 		for path, cookie := range routes {
+			if (origin == approvedUploadOrigin && path != "/rest/2.0/pcs/superfile2") || (approvedDownload(origin) && path != "/") {
+				return []byte{byte(loginInvalid)}
+			}
 			switch path {
-			case "/", "/api/check/login", "/api/list", "/api/filemetas":
+			case "/", "/api/check/login", "/api/list", "/api/filemetas", "/api/create", "/api/precreate", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2", "/api/home/info", "/api/download":
 			default:
 				return []byte{byte(loginInvalid)}
 			}
@@ -157,10 +178,75 @@ func (h *helper) initialize(p []byte) []byte {
 		h.cookies = nil
 		return []byte{byte(result)}
 	}
+	if init.UploadToken != "" && init.Origin == h.origin && validUploadToken(init.UploadToken) {
+		h.uploadToken = init.UploadToken
+	}
 	h.run, h.volume = init.RunID, init.VolumeID
 	h.disposableFixture = init.DisposableFixture
 	h.initialized = true
 	return []byte{byte(loginOK)}
+}
+
+func (h *helper) put(p []byte, verifyOnly bool) []byte {
+	if !h.initialized || h.disposableFixture || !hexID(h.run) || !hexID(h.volume) || len(p) <= 64 || len(p) > 64+maxUpload {
+		return []byte{1}
+	}
+	digest := sha256.Sum256(p[64:])
+	charge := int64(len(p) - 63)
+	if !verifyOnly {
+		charge *= 2
+	} // One binary upload plus verified readback.
+	if hex.EncodeToString(digest[:]) != string(p[:64]) || charge > maxTransfer-h.charged {
+		return []byte{1}
+	}
+	h.charged += charge
+	path := "/LocalDriveV2Research/" + h.run + "/" + h.volume + "/" + string(p[:64]) + "-" + strconv.Itoa(len(p)-64)
+	h.transferHost, h.transferTrace = "", ""
+	code := h.putVerified(path, p[64:], verifyOnly)
+	if (code == 29 || code == 33) && h.transferTrace != "" {
+		return append([]byte{code}, h.transferTrace...)
+	}
+	if (code == 14 || code == 22) && validHost(h.transferHost) {
+		return append([]byte{code}, h.transferHost...)
+	}
+	return []byte{code}
+}
+
+func validUploadToken(token string) bool {
+	if len(token) < 8 || len(token) > 2048 {
+		return false
+	}
+	for _, c := range token {
+		if c < 33 || c > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+func validHost(host string) bool {
+	if len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hexID(s string) bool {
+	if len(s) != 32 || strings.ToLower(s) != s {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func (h *helper) read(p []byte) []byte {
@@ -198,6 +284,16 @@ func (h *helper) read(p []byte) []byte {
 		return []byte{1}
 	}
 	h.charged += total + 1
+	if !h.disposableFixture && h.uploadToken != "" {
+		body, result := h.getVerified(objectPath, int(total))
+		if result != 0 {
+			return []byte{result}
+		}
+		if len(body) != int(total) || sha256.Sum256(body) != sha256Key(sha) {
+			return []byte{21}
+		}
+		return encodeRead(body, off, want)
+	}
 	link, size, err := h.lookup(objectPath)
 	if errors.Is(err, errUnapprovedDownload) {
 		return []byte{2}
@@ -230,6 +326,12 @@ func (h *helper) read(p []byte) []byte {
 	if !bytesEqual(digest[:], sha) {
 		return []byte{1}
 	}
+	return encodeRead(body, off, want)
+}
+
+func sha256Key(sha string) (digest [32]byte) { _, _ = hex.Decode(digest[:], []byte(sha)); return }
+
+func encodeRead(body []byte, off int64, want int) []byte {
 	out := make([]byte, 9+want)
 	out[0] = 0
 	putInt64(out[1:], off)
@@ -343,7 +445,11 @@ func readFrame(r *bufio.Reader) (byte, uint32, []byte, error) {
 		return 0, 0, nil, errors.New("frame")
 	}
 	n := binary.LittleEndian.Uint32(h[8:])
-	if n > maxControl {
+	limit := uint32(maxControl)
+	if h[6] == 3 || h[6] == 5 {
+		limit = maxUpload + 64
+	}
+	if n > limit {
 		return 0, 0, nil, errors.New("frame size")
 	}
 	p := make([]byte, n)
