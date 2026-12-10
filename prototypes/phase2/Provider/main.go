@@ -36,6 +36,11 @@ const disposableHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61
 
 var errUnapprovedDownload = errors.New("unapproved download destination")
 
+type unapprovedDownloadError struct{ host string }
+
+func (e *unapprovedDownloadError) Error() string { return errUnapprovedDownload.Error() }
+func (e *unapprovedDownloadError) Is(target error) bool { return target == errUnapprovedDownload }
+
 const providerUserAgent = "terabox;1.42.2.150;PC;PC-Windows;10.0.22631;WindowsTeraBox"
 
 type loginResult byte
@@ -297,6 +302,10 @@ func (h *helper) read(p []byte) []byte {
 	}
 	link, size, err := h.lookup(objectPath)
 	if errors.Is(err, errUnapprovedDownload) {
+		var rejected *unapprovedDownloadError
+		if errors.As(err, &rejected) && validHost(rejected.host) {
+			return append([]byte{2}, []byte("host "+rejected.host)...)
+		}
 		return []byte{2}
 	}
 	if err != nil || size != total {
@@ -365,7 +374,14 @@ func (h *helper) lookup(objectPath string) (string, int64, error) {
 		return "", 0, errors.New("object metadata did not match exact key")
 	}
 	link, err := url.Parse(item.Link)
-	if err != nil || link.Scheme != "https" || link.Host != strings.TrimPrefix(h.origin, "https://") || link.User != nil || link.Fragment != "" {
+	if err != nil {
+		return "", 0, errUnapprovedDownload
+	}
+	if link.Scheme != "https" || link.Host != strings.TrimPrefix(h.origin, "https://") || link.User != nil || link.Fragment != "" {
+		host := strings.ToLower(link.Hostname())
+		if validHost(host) {
+			return "", 0, &unapprovedDownloadError{host: host}
+		}
 		return "", 0, errUnapprovedDownload
 	}
 	return link.String(), item.Size, nil

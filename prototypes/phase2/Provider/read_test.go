@@ -80,6 +80,27 @@ func TestReadExactObjectAndByteSlice(t *testing.T) {
 	}
 }
 
+func TestUnapprovedDownloadReportsOnlyValidatedHostname(t *testing.T) {
+	const origin = "https://dm.1024terabox.com"
+	const host = "dm-d.1024terabox.com"
+	const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	path := "/LocalDriveV2Research/run/volume/" + hash + "-3"
+	calls := 0
+	h := &helper{initialized: true, origin: origin, run: "run", volume: "volume",
+		cookies: map[string]map[string]string{origin: {"/api/filemetas": "ndus=metadata"}},
+		client: &http.Client{Transport: readRoundTripper(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.URL.Path != "/api/filemetas" {
+				t.Fatal("rejected download host was contacted")
+			}
+			return response(`{"errno":0,"info":[{"path":"` + path + `","size":3,"isdir":0,"dlink":"https://` + host + `/private/path?token=never-return-this"}]}`), nil
+		})}}
+	got := h.read([]byte(hash + "\n3\n0\n3"))
+	if string(got) != "\x02host "+host || calls != 1 {
+		t.Fatalf("rejection trace = %q, metadata calls = %d", got, calls)
+	}
+}
+
 func TestReadRejectsUnsafeResponsesWithoutBytes(t *testing.T) {
 	body := []byte("abc")
 	sum := sha256.Sum256(body)

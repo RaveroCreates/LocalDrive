@@ -72,6 +72,7 @@ internal sealed class SignInWindow : Window
             _runId = existing[0];
             _volumeId = existing[1];
             _upload.Content = arena switch { { Writable: true } => "Serve writable cloud disk", { Serve: true } => "Serve read-only cloud disk", { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
+            if (arena is { Writable: true }) _files.Content = "Reconnect helper from signed-in files page";
         }
         Title = "TeraBox connection — LocalDrive V2";
         Width = 960;
@@ -107,12 +108,14 @@ internal sealed class SignInWindow : Window
         _connect.Click += async (_, _) => await ConnectAsync();
         _read.Click += async (_, _) => await ReadFixtureAsync();
         _upload.Click += async (_, _) => await UploadFixtureAsync();
-        _files.Click += (_, _) =>
+        _files.Click += async (_, _) =>
         {
-            var web = _browser.CoreWebView2;
-            var host = new Uri(web.Source).IdnHost;
-            var origin = host.EndsWith("1024terabox.com", StringComparison.Ordinal) ? "https://www.1024terabox.com" : Origin;
-            web.Navigate(origin + "/main");
+            if (_arena is { Writable: true })
+            {
+                await ReconnectFromFilesPageAsync();
+                return;
+            }
+            NavigateToFilesPage();
         };
         Closed += (_, _) =>
         {
@@ -205,9 +208,66 @@ internal sealed class SignInWindow : Window
         };
     }
 
+    private void NavigateToFilesPage()
+    {
+        var web = _browser.CoreWebView2;
+        var host = new Uri(web.Source).IdnHost;
+        var origin = host.EndsWith("1024terabox.com", StringComparison.Ordinal) ? "https://www.1024terabox.com" : Origin;
+        web.Navigate(origin + "/main");
+    }
+
+    private async Task ReconnectFromFilesPageAsync()
+    {
+        var web = _browser.CoreWebView2;
+        if (_transport is not null)
+        {
+            await _transport.DisposeAsync();
+            _transport = null;
+        }
+        _connect.IsEnabled = false;
+        _upload.IsEnabled = false;
+        _read.IsEnabled = false;
+        _files.IsEnabled = false;
+        try
+        {
+            var origin = new Uri(web.Source).IdnHost.EndsWith("1024terabox.com", StringComparison.Ordinal)
+                ? "https://www.1024terabox.com" : Origin;
+            var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<CoreWebView2NavigationCompletedEventArgs>? handler = null;
+            handler = (_, e) =>
+            {
+                web.NavigationCompleted -= handler;
+                completed.TrySetResult(e.IsSuccess);
+            };
+            web.NavigationCompleted += handler;
+            web.Navigate(origin + "/main");
+            if (!await completed.Task.WaitAsync(TimeSpan.FromSeconds(30), _closing.Token))
+            {
+                _status.Text = "TeraBox files page did not load; the existing browser session remains open.";
+                return;
+            }
+            var page = new Uri(web.Source);
+            if (page.GetLeftPart(UriPartial.Authority) != origin || page.AbsolutePath is not ("/main" or "/disk"))
+            {
+                _status.Text = "TeraBox did not keep the signed-in files page open; no new helper connection was made.";
+                return;
+            }
+            _connect.IsEnabled = true;
+            await ConnectAsync();
+        }
+        catch (OperationCanceledException) { if (!_closed) _status.Text = "Helper reconnect canceled; the browser session remains open."; }
+        catch (TimeoutException) { if (!_closed) _status.Text = "TeraBox files page timed out; the browser session remains open."; }
+        catch (Exception) { if (!_closed) _status.Text = "Helper reconnect failed safely; the browser session remains open."; }
+        finally
+        {
+            if (!_closed) { _connect.IsEnabled = _transport is null; _files.IsEnabled = _binaryIo || _transport is not null; }
+        }
+    }
+
     private async Task ConnectAsync()
     {
         _connect.IsEnabled = false;
+        _files.IsEnabled = false;
         try
         {
             var web = _browser.CoreWebView2;
@@ -233,11 +293,18 @@ internal sealed class SignInWindow : Window
                 var value = await web.ExecuteScriptAsync("typeof window.jsToken === 'string' && window.jsToken.length <= 2048 ? window.jsToken : null");
                 if (string.Equals(web.Source, page.AbsoluteUri, StringComparison.Ordinal)) uploadToken = JsonSerializer.Deserialize<string>(value);
             }
+            if (_arena is { Writable: true } && uploadToken is null)
+            {
+                _status.Text = "The signed-in files page did not provide its download token. Reconnect from the files page before serving the cloud disk.";
+                return;
+            }
             var transport = await TeraBoxTransport.StartAsync(_helper, _runId, _volumeId, origin, cookies, _closing.Token,
                 disposableFixture: !_binaryIo, uploadToken: uploadToken);
             if (_closed) { await transport.DisposeAsync(); return; }
             _transport = transport;
-            _status.Text = "TeraBox accepted this session and verified top-level folder access. No file was read and no drive was mounted.";
+            _status.Text = uploadToken is not null
+                ? "TeraBox accepted this session and verified top-level folder access. Signed-download token is held in memory only."
+                : "TeraBox accepted this session and verified top-level folder access. No file was read and no drive was mounted.";
             _read.IsEnabled = !_binaryIo;
             _files.IsEnabled = true;
             _upload.IsEnabled = true;
@@ -248,7 +315,7 @@ internal sealed class SignInWindow : Window
         catch (Exception) { if (!_closed) _status.Text = "The local helper could not start or its pipe closed before sign-in could be verified."; }
         finally
         {
-            if (!_closed) _connect.IsEnabled = _transport is null;
+            if (!_closed) { _connect.IsEnabled = _transport is null; _files.IsEnabled = _binaryIo || _transport is not null; }
         }
     }
 
@@ -262,6 +329,8 @@ internal sealed class SignInWindow : Window
     {
         _upload.IsEnabled = false;
         _read.IsEnabled = false;
+        bool serving = _arena is { Serve: true };
+        if (serving) _files.IsEnabled = false;
         if (_transport is null) return;
         try
         {
@@ -286,6 +355,7 @@ internal sealed class SignInWindow : Window
         catch (IOException) { if (!_closed) _status.Text = "Arena or receipt I/O failed. No successful restore was reported."; }
         catch (OperationCanceledException) { if (!_closed) _status.Text = "Binary transfer timed out or canceled; no verification receipt."; }
         catch (Exception) { if (!_closed) _status.Text = "The bounded V1 transfer did not produce a verification receipt."; }
+        finally { if (!_closed && serving) _files.IsEnabled = true; }
     }
 
     private async Task RunArenaOperationAsync(ArenaOperation operation)
