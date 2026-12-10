@@ -1,0 +1,14 @@
+[
+  {
+    "api": "python-truncate",
+    "logical_bytes": 16777216,
+    "allocated_bytes": 65536,
+    "elapsed_ms": 31.59339999911026
+  },
+  {
+    "api": "win32-end-of-file",
+    "logical_bytes": 16777216,
+    "allocated_bytes": 0,
+    "elapsed_ms": 0.24090000079013407
+  }
+]

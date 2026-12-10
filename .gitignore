@@ -12,3 +12,7 @@ vendor/downloads/
 vendor/
 chrome-extension/
 WORK_CHECKPOINT.md
+.pi/memory/
+.pi/research-cache/
+graphify-out/
+prototypes/__pycache__/

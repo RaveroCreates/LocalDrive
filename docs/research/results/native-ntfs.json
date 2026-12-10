@@ -1,0 +1,94 @@
+{
+  "prototype": "native-windows-filesystem",
+  "utc": "2026-12-10T11:28:23Z",
+  "os": "Windows-11-10.0.26200-SP0",
+  "python": "3.13.17",
+  "wall_seconds": 2.1634428999986994,
+  "parent_cpu_seconds": 0.625,
+  "results": [
+    {
+      "name": "create_zero_byte_read_delete",
+      "status": "pass",
+      "elapsed_ms": 0.5137999996804865,
+      "detail": null
+    },
+    {
+      "name": "allocation_size_eof_random_write_truncate_zero_extend",
+      "status": "pass",
+      "elapsed_ms": 269.6758000001864,
+      "detail": {
+        "requested_allocation_bytes": 67108864,
+        "eof_after_allocation": 0
+      }
+    },
+    {
+      "name": "150_gib_sparse_zero_hole_and_tail",
+      "status": "pass",
+      "elapsed_ms": 18.304600000192295,
+      "detail": {
+        "logical_bytes": 161061273600,
+        "data_allocation_bytes": 65536,
+        "note": "Sparse EOF, NOT 150 GiB physical preallocation or game data."
+      }
+    },
+    {
+      "name": "memory_mapped_write_flush_reopen",
+      "status": "pass",
+      "elapsed_ms": 42.739200000141864,
+      "detail": null
+    },
+    {
+      "name": "four_threads_disjoint_random_access",
+      "status": "pass",
+      "elapsed_ms": 70.5273000003217,
+      "detail": null
+    },
+    {
+      "name": "cross_process_byte_range_lock_denial",
+      "status": "pass",
+      "elapsed_ms": 46.72990000108257,
+      "detail": null
+    },
+    {
+      "name": "112_staged_moves_hashes_and_manifest_replacement",
+      "status": "pass",
+      "elapsed_ms": 1178.2676999991963,
+      "detail": {
+        "file_hashes_checked_before_and_after_move": 112,
+        "note": "Replacement result checked; concurrent-reader atomicity and crash ordering not tested."
+      }
+    },
+    {
+      "name": "fsync_survives_writer_process_exit",
+      "status": "pass",
+      "elapsed_ms": 60.3291999996145,
+      "detail": "Abrupt child-process exit after fsync; NOT power loss, OS crash or engine recovery."
+    },
+    {
+      "name": "warm_buffered_io_smoke_benchmark",
+      "status": "pass",
+      "elapsed_ms": 210.84049999990384,
+      "detail": {
+        "size_bytes": 33554432,
+        "sequential_write_mib_s_including_fsync": 235.81586023900178,
+        "sequential_read_mib_s_including_validation": 842.1916985841981,
+        "random_4k_read_us": {
+          "0.5": 8.3,
+          "0.95": 19.9,
+          "0.99": 26.7
+        },
+        "samples": 2000,
+        "note": "OS cache enabled, warm reads, Python overhead. Not physical-disk or cloud throughput."
+      }
+    }
+  ],
+  "scratch_removed": true,
+  "excluded": [
+    "cloud",
+    "Steam",
+    "gameplay",
+    "power loss",
+    "V2 engine",
+    "cold disk benchmark"
+  ]
+}

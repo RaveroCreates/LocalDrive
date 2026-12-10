@@ -1,0 +1,98 @@
+{
+  "prototype": "rclone-winfsp-local-backend",
+  "utc": "2026-12-10T11:28:26Z",
+  "engine_sha256": "50d3e0a30d03678e02d0b65bb82f9ee5896681478f16cf66b34a71f8e0bed153",
+  "engine_version": "rclone v1.75.2-DEV\n- os/version: Microsoft Windows 11 Pro 25H2 25H2 (64 bit)\n- os/kernel: 10.0.26200.9974 (x86_64)\n- os/type: windows\n- os/arch: amd64\n- go/version: go1.27.0\n- go/linking: static\n- go/tags: cmount\n",
+  "provenance": "Existing installed engine, not independently matched to a released archive.",
+  "excluded": [
+    "TeraBox",
+    "Steam",
+    "gameplay",
+    "exact V1 binary comparison",
+    "power loss"
+  ],
+  "unauthorized_rc_http_status": 401,
+  "results": [
+    {
+      "name": "create_zero_byte_read_delete",
+      "status": "pass",
+      "elapsed_ms": 32.16139999858569,
+      "detail": null
+    },
+    {
+      "name": "allocation_size_eof_random_write_truncate_zero_extend",
+      "status": "pass",
+      "elapsed_ms": 2350.7666000004974,
+      "detail": {
+        "requested_allocation_bytes": 67108864,
+        "eof_after_allocation": 0
+      }
+    },
+    {
+      "name": "150_gib_sparse_zero_hole_and_tail",
+      "status": "skipped",
+      "reason": "Requires explicit --large-sparse on a native NTFS scratch volume, never a cloud mount."
+    },
+    {
+      "name": "memory_mapped_write_flush_reopen",
+      "status": "pass",
+      "elapsed_ms": 95.36779999871214,
+      "detail": null
+    },
+    {
+      "name": "four_threads_disjoint_random_access",
+      "status": "pass",
+      "elapsed_ms": 146.69510000021546,
+      "detail": null
+    },
+    {
+      "name": "cross_process_byte_range_lock_denial",
+      "status": "pass",
+      "elapsed_ms": 99.81950000110373,
+      "detail": null
+    },
+    {
+      "name": "112_staged_moves_hashes_and_manifest_replacement",
+      "status": "pass",
+      "elapsed_ms": 6149.212099999204,
+      "detail": {
+        "file_hashes_checked_before_and_after_move": 112,
+        "note": "Replacement result checked; concurrent-reader atomicity and crash ordering not tested."
+      }
+    },
+    {
+      "name": "fsync_survives_writer_process_exit",
+      "status": "pass",
+      "elapsed_ms": 113.51900000045134,
+      "detail": "Abrupt child-process exit after fsync; NOT power loss, OS crash or engine recovery."
+    },
+    {
+      "name": "warm_buffered_io_smoke_benchmark",
+      "status": "pass",
+      "elapsed_ms": 618.8036000003194,
+      "detail": {
+        "size_bytes": 33554432,
+        "sequential_write_mib_s_including_fsync": 623.7318265076386,
+        "sequential_read_mib_s_including_validation": 104.69032275358067,
+        "random_4k_read_us": {
+          "0.5": 90.8,
+          "0.95": 145.6,
+          "0.99": 186.1
+        },
+        "samples": 2000,
+        "note": "OS cache enabled, warm reads, Python overhead. Not physical-disk or cloud throughput."
+      }
+    }
+  ],
+  "held_open_cache": {
+    "target_bytes": 8388608,
+    "written_payload_bytes": 16777216,
+    "observed_cache_file_allocation_bytes": 16789733,
+    "exceeded_target": true,
+    "note": "Point sample, not peak; excludes NTFS metadata and backing store."
+  },
+  "local_backend_upload_readback": "pass",
+  "local_backend_zero_byte_persistence": "pass",
+  "owned_mount_removed": true,
+  "scratch_removed": true
+}

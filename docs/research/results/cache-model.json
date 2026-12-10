@@ -1,0 +1,110 @@
+{
+  "prototype": "in-memory-cache-model",
+  "utc": "2026-12-10T11:28:24Z",
+  "checks_run": 8,
+  "failures": 0,
+  "errors": 0,
+  "traces": [
+    {
+      "budget_gib": 1,
+      "block_kib": 256,
+      "hits": 1207,
+      "misses": 624473,
+      "hit_ratio": 0.0019291011379618975,
+      "modeled_payload_peak_bytes": 1073741824,
+      "modeled_download_bytes": 163701850112,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 1,
+      "block_kib": 1024,
+      "hits": 356,
+      "misses": 163564,
+      "hit_ratio": 0.0021717911176183506,
+      "modeled_payload_peak_bytes": 1073741824,
+      "modeled_download_bytes": 171509284864,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 1,
+      "block_kib": 4096,
+      "hits": 148,
+      "misses": 48332,
+      "hit_ratio": 0.0030528052805280526,
+      "modeled_payload_peak_bytes": 1073741824,
+      "modeled_download_bytes": 202719100928,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 2,
+      "block_kib": 256,
+      "hits": 1267,
+      "misses": 624413,
+      "hit_ratio": 0.0020249968034778162,
+      "modeled_payload_peak_bytes": 2147483648,
+      "modeled_download_bytes": 163686121472,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 2,
+      "block_kib": 1024,
+      "hits": 420,
+      "misses": 163500,
+      "hit_ratio": 0.002562225475841874,
+      "modeled_payload_peak_bytes": 2147483648,
+      "modeled_download_bytes": 171442176000,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 2,
+      "block_kib": 4096,
+      "hits": 201,
+      "misses": 48279,
+      "hit_ratio": 0.004146039603960396,
+      "modeled_payload_peak_bytes": 2147483648,
+      "modeled_download_bytes": 202496802816,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 10,
+      "block_kib": 256,
+      "hits": 1830,
+      "misses": 623850,
+      "hit_ratio": 0.00292481779823552,
+      "modeled_payload_peak_bytes": 10737418240,
+      "modeled_download_bytes": 163538534400,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 10,
+      "block_kib": 1024,
+      "hits": 969,
+      "misses": 162951,
+      "hit_ratio": 0.005911420204978038,
+      "modeled_payload_peak_bytes": 10737418240,
+      "modeled_download_bytes": 170866507776,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    },
+    {
+      "budget_gib": 10,
+      "block_kib": 4096,
+      "hits": 721,
+      "misses": 47759,
+      "hit_ratio": 0.014872112211221122,
+      "modeled_payload_peak_bytes": 10737418240,
+      "modeled_download_bytes": 200315764736,
+      "note": "LRU read-only model; one object GET per miss, no prefetch, latency or metadata cost."
+    }
+  ],
+  "wall_seconds": 1.4929025000001275,
+  "not_implemented": [
+    "persistent journal",
+    "real crash recovery",
+    "real concurrency",
+    "filesystem or block-device adapter",
+    "strict physical disk accounting",
+    "network/provider",
+    "adaptive/predictive prefetch",
+    "gameplay"
+  ]
+}
