@@ -247,7 +247,7 @@ internal sealed class SignInWindow : Window
                 return;
             }
             var page = new Uri(web.Source);
-            if (page.GetLeftPart(UriPartial.Authority) != origin || page.AbsolutePath is not ("/main" or "/disk"))
+            if (!TeraBoxTransport.IsSupportedOrigin(page.GetLeftPart(UriPartial.Authority)) || page.AbsolutePath is not ("/main" or "/disk"))
             {
                 _status.Text = "TeraBox did not keep the signed-in files page open; no new helper connection was made.";
                 return;
