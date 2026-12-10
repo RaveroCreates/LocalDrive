@@ -39,7 +39,8 @@ func (h *helper) getVerified(path string, size int) ([]byte, byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client, wire := h.objectClient()
-	data, status := terabox.LocalDriveGet(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, size, wire.allowDownload, wire.takeDownloadDenial)
+	data, status := terabox.LocalDriveGet(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, size, wire.allowDownload, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
+	h.transferTrace = summarizeTransfer(wire.trace)
 	if wire.denied != 0 {
 		return nil, wire.denied
 	}
@@ -71,10 +72,18 @@ func (h *helper) putVerified(path string, data []byte, verifyOnly bool) byte {
 		}
 		wire.partOrigin = destination
 		return true
-	}, wire.takeDownloadDenial)
-	h.transferTrace = strings.Join(wire.trace, "; ")
+	}, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
+	h.transferTrace = summarizeTransfer(wire.trace)
 	if wire.denied != 0 {
 		return wire.denied
+	}
+	return result
+}
+
+func summarizeTransfer(trace []string) string {
+	result := strings.Join(trace, "; ")
+	if len(result) > 640 {
+		return result[len(result)-640:]
 	}
 	return result
 }
@@ -122,7 +131,7 @@ func safeTokenRoute(u *url.URL) string {
 	switch path {
 	case "":
 		path = "/"
-	case "/", "/main", "/login", "/home", "/disk":
+	case "/", "/main", "/login", "/home", "/disk", "/api/download", "/api/home/info":
 	default:
 		path = "/[path redacted]"
 	}
@@ -199,6 +208,9 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		w.denied = 25
 		return nil, errors.New("provider request failed")
+	}
+	if download || u.Path == "/api/download" || u.Path == "/api/home/info" {
+		w.trace = append(w.trace, fmt.Sprintf("%s HTTP %d cookie %t", safeTokenRoute(u), resp.StatusCode, req.Header.Get("Cookie") != ""))
 	}
 	if download && resp.StatusCode == http.StatusFound && origin == approvedRegionalDownloadOrigin {
 		if target, err := u.Parse(resp.Header.Get("Location")); err == nil && target.User == nil && target.Fragment == "" &&

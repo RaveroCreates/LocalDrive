@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product)
+param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product,[switch]$Restored)
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run in an elevated Windows PowerShell.' }
@@ -7,7 +7,7 @@ $cache = Join-Path $root '.pi\research-cache'
 $run = Join-Path $cache $Product
 $info = Get-Content -LiteralPath (Join-Path $run 'host.jsonl') -TotalCount 1 | ConvertFrom-Json
 $id = [guid]$info.volumeId
-$arena = Join-Path $run 'arena'
+$arena = Join-Path $run $(if ($Restored) { 'restored-arena' } else { 'arena' })
 $exe = Join-Path $cache 'dotnet-10.0.405\dotnet.exe'
 $app = Join-Path $PSScriptRoot 'bin\Release\net10.0-windows\LocalDriveV2.WinSpd.dll'
 if ($info.productId -ne $Product -or $Product -ne ('LDV2-' + $id.ToString('N').Substring(0,10))) { throw 'Invalid test run identity.' }

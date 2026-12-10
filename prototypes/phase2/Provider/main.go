@@ -203,7 +203,7 @@ func (h *helper) put(p []byte, verifyOnly bool) []byte {
 	path := "/LocalDriveV2Research/" + h.run + "/" + h.volume + "/" + string(p[:64]) + "-" + strconv.Itoa(len(p)-64)
 	h.transferHost, h.transferTrace = "", ""
 	code := h.putVerified(path, p[64:], verifyOnly)
-	if (code == 29 || code == 33) && h.transferTrace != "" {
+	if (code == 29 || code >= 30) && h.transferTrace != "" {
 		return append([]byte{code}, h.transferTrace...)
 	}
 	if (code == 14 || code == 22) && validHost(h.transferHost) {
@@ -285,9 +285,10 @@ func (h *helper) read(p []byte) []byte {
 	}
 	h.charged += total + 1
 	if !h.disposableFixture && h.uploadToken != "" {
+		h.transferTrace = ""
 		body, result := h.getVerified(objectPath, int(total))
 		if result != 0 {
-			return []byte{result}
+			return append([]byte{result}, "key "+sha+"; "+h.transferTrace...)
 		}
 		if len(body) != int(total) || sha256.Sum256(body) != sha256Key(sha) {
 			return []byte{21}

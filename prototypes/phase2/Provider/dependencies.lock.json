@@ -13,15 +13,15 @@
   "archiveSha256": "ef91a12247a32a2ec27071688d7acd3e6b0e96e9419bb7bec3cc29770a424635",
   "localImplementation": {
     "helper": "main.go",
-    "helperSha256": "73b56f3454d5178ea594fdc71fe2f8cd8e9d467cd3243cf923562311563f9392",
+    "helperSha256": "25943531896095ac7b7b8b870aee42e63ebb31af9c2d6b27d7c13de078ecebb7",
     "transport": "../LocalDriveV2.Core/Provider/TeraBoxTransport.cs",
-    "transportSha256": "abe8f93ef79b51d85d08fd080adec1ac649b6b4e545099996a1f30df79f4d7f8",
+    "transportSha256": "e6fea76ebe07c5eac3bc39d3f4f39a67500a1860c3fa5f77dc097603a08c95a7",
     "v1Verifier": "login_v1.go",
     "v1VerifierSha256": "dfaf82534d485ec8f4382d161a6c85fa7628ac492f0c91cc464d61d41931bde9",
     "v1Overlay": "v1_login_overlay.go.txt",
-    "v1OverlaySha256": "bc23ee7d77c1330821ee701f7fa21dc8d3844c2aab642fbdeaad140422b0b003",
+    "v1OverlaySha256": "31613109ba962ffc814543cc7d21950ce63383a70195e7e4dc9c3bee777502ac",
     "v1Upload": "put_v1.go",
-    "v1UploadSha256": "605c5aa202042785dc0ae08b2b376d13cdfb7b235f03bd70f5a751cc9fb3430a",
+    "v1UploadSha256": "df5f319d09d0c765cb54f1bd7c4f8058e7c316260fbd596f460065d6aa4ad6b8",
     "summary": "pinned login and bounded root verification; single-part V1 upload scoped to disposable run/volume and independently SHA-256-verified readback; delete refused"
   }
 }

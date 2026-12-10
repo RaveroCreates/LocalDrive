@@ -48,7 +48,7 @@ func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, coo
 
 // LocalDrivePutVerified uses the pinned V1 multipart calls with one part and no
 // overwrite. Its caller confines all requests and credential destinations.
-func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly bool, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool) byte {
+func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly bool, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool, note func(string)) byte {
 	if config.SetConfigPath("") != nil {
 		return 10
 	}
@@ -94,8 +94,11 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 		if err != nil || decodeMD5(created.MD5) != checksum {
 			return 18
 		}
+		note("upload committed and MD5 matched")
+	} else {
+		note("existing object found")
 	}
-	data, status := localDriveGet(ctx, f, target, len(payload), allowDownload, downloadDenied)
+	data, status := localDriveGet(ctx, f, target, len(payload), allowDownload, downloadDenied, note)
 	if status != 0 {
 		return status
 	}
@@ -105,19 +108,20 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 	return 0
 }
 
-func LocalDriveGet(ctx context.Context, client *http.Client, origin, cookie, target, token string, size int, allowDownload func(string) bool, downloadDenied func() bool) ([]byte, byte) {
+func LocalDriveGet(ctx context.Context, client *http.Client, origin, cookie, target, token string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {
 	if config.SetConfigPath("") != nil {
 		return nil, 10
 	}
 	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: &Options{Cookie: valuedCookie(cookie), Domain: origin}, client: rest.NewClient(client), jsToken: token}
-	return localDriveGet(ctx, f, target, size, allowDownload, downloadDenied)
+	return localDriveGet(ctx, f, target, size, allowDownload, downloadDenied, note)
 }
 
-func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDownload func(string) bool, downloadDenied func() bool) ([]byte, byte) {
+func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {
 	item, err := f.apiItemInfo(ctx, target, true)
 	if err != nil || item.Path != target || item.Isdir != 0 || item.Size != int64(size) {
 		return nil, 19
 	}
+	note(fmt.Sprintf("exact path and size matched object %d size %d", item.ID, item.Size))
 	link := item.DownloadLink
 	if !allowDownload(link) {
 		return nil, 22
@@ -127,8 +131,22 @@ func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDow
 	if err != nil && downloadDenied() {
 		// Ask the pinned V1 signed-download API for this exact fs_id, not a replay of the refused URL.
 		alternative, signErr := f.apiDownloadLink(ctx, item.ID)
-		if signErr != nil || alternative.FileInfo.Size != item.Size || len(alternative.DownloadLink) != 1 ||
-			alternative.DownloadLink[0].ID != fmt.Sprint(item.ID) {
+		if signErr != nil {
+			if providerErr, ok := signErr.(api.ErrorInterface); ok {
+				note(fmt.Sprintf("signed-link API errno %d", providerErr.ErrorNumber()))
+			}
+			return nil, 32
+		}
+		if len(alternative.DownloadLink) != 1 {
+			note(fmt.Sprintf("signed-link count %d", len(alternative.DownloadLink)))
+			return nil, 32
+		}
+		if alternative.DownloadLink[0].ID != fmt.Sprint(item.ID) {
+			note("signed-link object ID mismatch")
+			return nil, 32
+		}
+		if alternative.FileInfo.Size != item.Size {
+			note(fmt.Sprintf("signed-link size %d expected %d", alternative.FileInfo.Size, item.Size))
 			return nil, 32
 		}
 		if !allowDownload(alternative.DownloadLink[0].URL) {

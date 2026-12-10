@@ -77,8 +77,9 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         key.Validate(MaxChunk);
         if (offset < 0 || length <= 0 || offset > key.Length || length > MaxChunk || length > key.Length - offset) throw new ArgumentOutOfRangeException(nameof(length));
         var payload = BuildControl(key, offset, length);
-        var response = await RoundTripAsync(2, payload, length + 9, ct).ConfigureAwait(false);
-        if (response.Length == 1 && response[0] != 0) throw new TeraBoxReadException(response[0]);
+        var response = await RoundTripAsync(2, payload, Math.Max(768, length + 9), ct).ConfigureAwait(false);
+        if (response.Length > 0 && response[0] != 0)
+            throw new TeraBoxReadException(response[0], ReadSafeTrace(response));
         if (response.Length < 9 || response[0] != 0) throw new IOException("TeraBox helper rejected range");
         var returnedOffset = BinaryPrimitives.ReadInt64LittleEndian(response.AsSpan(1, 8));
         if (returnedOffset != offset || response.Length - 9 != length) throw new IOException("Invalid range response");
@@ -98,11 +99,9 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         System.Text.Encoding.ASCII.GetBytes(key.Sha256.ToLowerInvariant(), request);
         content.CopyTo(request.AsMemory(64));
         var reply = await RoundTripAsync(op, request, 768, ct).ConfigureAwait(false);
-        if (reply.Length > 1 && reply[0] is 29 or 33)
+        if (reply.Length > 1 && reply[0] is >= 29 and <= 33)
         {
-            string trace = System.Text.Encoding.ASCII.GetString(reply.AsSpan(1));
-            if (trace.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '/' or '[' or ']' or ' ' or ';' or '>'))
-                throw new TeraBoxWriteException(reply[0], trace);
+            if (ReadSafeTrace(reply) is { } trace) throw new TeraBoxWriteException(reply[0], trace);
         }
         if (reply.Length > 1 && reply[0] is 14 or 22)
         {
@@ -115,6 +114,13 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
 
     public Task DeleteUnreferencedAsync(ContentObjectKey key, ObjectOwnership ownership, CancellationToken ct = default) =>
         throw new NotSupportedException("TeraBox transport is read-only; delete is deliberately disabled");
+
+    private static string? ReadSafeTrace(byte[] response)
+    {
+        if (response.Length < 2 || response.Length > 768) return null;
+        string trace = System.Text.Encoding.ASCII.GetString(response.AsSpan(1));
+        return trace.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '/' or '[' or ']' or ' ' or ';' or '>') ? trace : null;
+    }
 
     private async Task<byte[]> RoundTripAsync(byte type, byte[] payload, int responseLimit, CancellationToken ct)
     {
@@ -200,17 +206,20 @@ public sealed class TeraBoxWriteException(byte code, string? host = null) : IOEx
     29 => "The V1 upload-token page redirected outside the approved HTTPS routes." + (host is null ? "" : " " + host),
     30 => "The approved download host refused the signed link (HTTP 403); the browser had no matching download cookie.",
     31 => "The approved download host refused the signed link (HTTP 403) even with its own browser cookie.",
-    32 => "The initial download returned HTTP 403, and V1's signed-download API did not issue a validated link for the exact object.",
+    32 => "The initial download returned HTTP 403, and V1's signed-download API did not issue a validated link for the exact object. " + host,
     33 => "The signed download returned an unsupported response. " + host,
     _ => "The helper refused the binary upload request."
 });
 
-public sealed class TeraBoxReadException(byte code) : IOException(code switch
+public sealed class TeraBoxReadException(byte code, string? trace = null) : IOException((code switch
 {
     2 => "The fixture metadata points to an unapproved download host. No download was attempted.",
     3 => "TeraBox did not return matching metadata for the exact fixture path. No file bytes were accepted.",
-    _ => "The fixture read was refused or failed the range/length/hash checks. No file bytes were accepted."
-});
+    19 => "TeraBox did not return the expected path and size for the requested checkpoint object.",
+    21 => "The fetched checkpoint object did not match its expected length or SHA-256.",
+    32 => "The initial download returned HTTP 403 and the V1 fallback did not return a validated link.",
+    _ => "The checkpoint object read failed. No file bytes were accepted."
+}) + (trace is null ? "" : " " + trace));
 
 public sealed class TeraBoxSignInException(byte code) : IOException(code switch
 {
