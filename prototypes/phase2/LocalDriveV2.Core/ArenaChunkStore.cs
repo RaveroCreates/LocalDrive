@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 
 namespace LocalDriveV2.Core;
 
-// The integration probe deliberately exposes one stream and full-chunk operations only.
+// One sparse block stream backed by fixed, checksummed copy-on-write chunks.
 public sealed class ArenaChunkStore : IAsyncDisposable
 {
     private const int HashBytes = 32;
@@ -103,6 +103,39 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             }
             catch { _faulted = true; throw; }
         }
+    }
+
+    public void ReadWithinChunk(long index, int offset, Span<byte> destination)
+    {
+        ValidateChunkRange(offset, destination.Length);
+        ReadChunk(index).AsSpan(offset, destination.Length).CopyTo(destination);
+    }
+
+    public long WriteWithinChunk(long index, int offset, ReadOnlySpan<byte> source)
+    {
+        ValidateChunkRange(offset, source.Length);
+        lock (_gate)
+        {
+            var data = ReadChunk(index);
+            source.CopyTo(data.AsSpan(offset));
+            return WriteChunk(index, data);
+        }
+    }
+
+    public void FlushDurable()
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            try { _arena.Flush(); }
+            catch { _faulted = true; throw; }
+        }
+    }
+
+    private void ValidateChunkRange(int offset, int length)
+    {
+        if (offset < 0 || length <= 0 || offset > _arena.Layout.ChunkBytes - length)
+            throw new ArgumentOutOfRangeException(nameof(offset), "A single block request cannot cross a chunk boundary");
     }
 
     public void Checkpoint()
