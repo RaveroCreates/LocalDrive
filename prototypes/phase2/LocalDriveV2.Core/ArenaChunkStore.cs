@@ -136,6 +136,42 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         }
     }
 
+    public bool RemoveChunk(long index, string expectedHash)
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            ValidateIndex(index);
+            if (!_map.TryGetValue(index, out var current)) return false;
+            byte[] expected;
+            try { expected = Convert.FromHexString(expectedHash); }
+            catch (FormatException) { throw new ArgumentException("Expected SHA-256 is invalid", nameof(expectedHash)); }
+            if (expected.Length != HashBytes || !CryptographicOperations.FixedTimeEquals(current.Hash, expected)) return false;
+            var sequence = checked(_sequence + 1);
+            Span<byte> record = stackalloc byte[RecordBytes];
+            PutLong(record, sequence);
+            WriteEntry(record[8..], index, -1, new byte[HashBytes]);
+            SHA256.HashData(record[..RecordBodyBytes], record.Slice(RecordBodyBytes, HashBytes));
+            PutLong(record[^8..], Committed);
+            try
+            {
+                if (_walNext > BoundedArena.WalEpochBytes - RecordStride) PublishCheckpoint();
+                var offset = WalOffset(_generation) + _walNext;
+                _arena.WriteReserved(offset, record[..^8]);
+                _arena.Flush();
+                OnWalBodyFlushed?.Invoke();
+                _arena.WriteReserved(offset + RecordBytes - 8, record[^8..]);
+                _arena.Flush();
+                _slots.Remove(current.Slot);
+                _map.Remove(index);
+                _walNext += RecordStride;
+                _sequence = sequence;
+                return true;
+            }
+            catch { _faulted = true; throw; }
+        }
+    }
+
     public void ReadWithinChunk(long index, int offset, Span<byte> destination)
     {
         ValidateChunkRange(offset, destination.Length);
@@ -279,7 +315,16 @@ public sealed class ArenaChunkStore : IAsyncDisposable
     {
         var index = Long(bytes);
         var slot = Long(bytes[8..]);
-        if (!ValidIndex(index) || slot < 0 || slot >= _arena.Layout.SlotCount || _slots.Contains(slot) ||
+        if (!ValidIndex(index)) throw new StoreIntegrityException("Invalid arena logical address");
+        if (slot == -1)
+        {
+            if (checkpoint || bytes.Slice(16, HashBytes).ContainsAnyExcept((byte)0) || !_map.TryGetValue(index, out var old))
+                throw new StoreIntegrityException("Invalid arena removal record");
+            _map.Remove(index);
+            _slots.Remove(old.Slot);
+            return;
+        }
+        if (slot < 0 || slot >= _arena.Layout.SlotCount || _slots.Contains(slot) ||
             (checkpoint && _map.ContainsKey(index)) || (!_map.ContainsKey(index) && (_map.Count >= MaxEntries || _slots.Count >= _arena.Layout.SlotCount - 1)))
             throw new StoreIntegrityException("Invalid arena slot reference");
         ApplyEntry(index, slot, bytes.Slice(16, HashBytes).ToArray());

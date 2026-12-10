@@ -5,6 +5,17 @@ if (args is ["--arena-crash-child", var childRoot, var childChunk, var childBoun
     await ArenaStoreTests.ChildAsync(childRoot, int.Parse(childChunk), childBoundary);
     return;
 }
+if (args is ["--cloud-overlay-dirty-child", var overlayRoot, var overlayBudget, var overlayLogical, var overlayChunk, var overlayIndex, var overlaySeed])
+{
+    await CloudOverlayTests.DirtyChildAsync(overlayRoot, long.Parse(overlayBudget), long.Parse(overlayLogical), int.Parse(overlayChunk), long.Parse(overlayIndex), byte.Parse(overlaySeed));
+    return;
+}
+if (args is ["--suite", "cloud-overlay"])
+{
+    var overlayAssertions = await CloudOverlayTests.RunAsync();
+    Console.WriteLine($"PASS suite=cloud-overlay assertions={overlayAssertions}");
+    return;
+}
 
 if (args is ["--profile-local-writes"])
 {

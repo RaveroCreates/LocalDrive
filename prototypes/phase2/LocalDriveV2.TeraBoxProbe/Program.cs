@@ -15,12 +15,12 @@ internal static class Program
     private static void Main(string[] args)
     {
         if (args is [var executable, var mode, var arena, var run, var volume, var logical, var cache, var receipt] &&
-            mode is "--publish-arena" or "--restore-arena" or "--serve-cloud" && Path.IsPathFullyQualified(executable) && File.Exists(executable) &&
+            mode is "--publish-arena" or "--restore-arena" or "--serve-cloud" or "--serve-cloud-write" && Path.IsPathFullyQualified(executable) && File.Exists(executable) &&
             Path.IsPathFullyQualified(arena) && Guid.TryParseExact(run, "N", out _) && Guid.TryParseExact(volume, "N", out _) &&
             long.TryParse(logical, out long logicalBytes) && long.TryParse(cache, out long cacheBytes) && Path.IsPathFullyQualified(receipt))
         {
             var options = new BoundedArenaOptions(arena, cacheBytes, logicalBytes, 256 * 1024);
-            var operation = new ArenaOperation(options, receipt, mode == "--restore-arena", mode == "--serve-cloud");
+            var operation = new ArenaOperation(options, receipt, mode == "--restore-arena", mode is "--serve-cloud" or "--serve-cloud-write", mode == "--serve-cloud-write");
             new Application().Run(new SignInWindow(executable, true, [run, volume], operation));
             return;
         }
@@ -35,7 +35,7 @@ internal static class Program
     }
 }
 
-internal sealed record ArenaOperation(BoundedArenaOptions Options, string ReceiptPath, bool Restore, bool Serve);
+internal sealed record ArenaOperation(BoundedArenaOptions Options, string ReceiptPath, bool Restore, bool Serve, bool Writable);
 
 internal sealed class SignInWindow : Window
 {
@@ -71,7 +71,7 @@ internal sealed class SignInWindow : Window
         {
             _runId = existing[0];
             _volumeId = existing[1];
-            _upload.Content = arena switch { { Serve: true } => "Serve read-only cloud disk", { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
+            _upload.Content = arena switch { { Writable: true } => "Serve writable cloud disk", { Serve: true } => "Serve read-only cloud disk", { Restore: true } => "Restore into fresh local arena", { Restore: false } => "Publish unmounted arena", _ => "Verify existing binary fixture" };
         }
         Title = "TeraBox connection — LocalDrive V2";
         Width = 960;
@@ -296,10 +296,16 @@ internal sealed class SignInWindow : Window
         if (operation.Restore || operation.Serve)
         {
             _status.Text = operation.Serve ? "Loading cloud disk mapping only…" : "Restoring verified cloud chunks into a fresh arena…";
-            await using var input = File.OpenRead(operation.ReceiptPath);
-            if (input.Length is < 1 or > 4096) throw new StoreIntegrityException("Invalid trusted receipt size");
-            var receipt = await JsonSerializer.DeserializeAsync<ContentObjectKey>(input, cancellationToken: ct)
-                ?? throw new StoreIntegrityException("No trusted receipt");
+            ContentObjectKey receipt;
+            if (operation.Writable && (File.Exists(operation.Options.DirectoryPath + ".cloud-base") || File.Exists(operation.Options.DirectoryPath + ".cloud-base.pending")))
+                receipt = CloudBlockReader.ReadBoundReceipt(operation.Options, volume);
+            else
+            {
+                await using var input = File.OpenRead(operation.ReceiptPath);
+                if (input.Length is < 1 or > 4096) throw new StoreIntegrityException("Invalid trusted receipt size");
+                receipt = await JsonSerializer.DeserializeAsync<ContentObjectKey>(input, cancellationToken: ct)
+                    ?? throw new StoreIntegrityException("No trusted receipt");
+            }
             if (operation.Serve)
             {
                 string pipeName = Guid.NewGuid().ToString("N");
@@ -309,7 +315,7 @@ internal sealed class SignInWindow : Window
                     {
                         if (!_closed) _status.Text = $"Cloud pipe {pipeName}; data chunks {count}; data bytes {bytes}";
                     });
-                }, ct);
+                }, ct, operation.Writable);
                 if (!_closed) _status.Text += "; disconnected";
                 return;
             }

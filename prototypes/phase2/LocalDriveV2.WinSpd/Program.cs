@@ -5,7 +5,8 @@ using LocalDriveV2.Core.Provider;
 using Spd;
 using Spd.Interop;
 
-bool cloudRead = args is ["cloud-read", _, _, _, _, _, _, _, _];
+bool cloudRead = args is ["cloud-read" or "cloud-write" or "cloud-resume" or "cloud-publish", _, _, _, _, _, _, _, _];
+bool writable = cloudRead && args[0] != "cloud-read";
 string? pipeName = cloudRead ? args[5] : null;
 uint serverPid = 0;
 ContentObjectKey? receipt = cloudRead && uint.TryParse(args[8], NumberStyles.None, CultureInfo.InvariantCulture, out serverPid) && serverPid != 0 && int.TryParse(args[7], NumberStyles.None, CultureInfo.InvariantCulture, out int rootLength)
@@ -17,7 +18,7 @@ if ((cloudRead ? args[..5] : args) is not [var operation, var arenaPath, var vol
     !long.TryParse(budgetText, NumberStyles.None, CultureInfo.InvariantCulture, out var budget))
 {
     Console.Error.WriteLine("Usage: LocalDriveV2.WinSpd create|open|inspect ABSOLUTE_ARENA_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES");
-    Console.Error.WriteLine("       LocalDriveV2.WinSpd cloud-read NEW_CACHE_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES PIPE_GUID ROOT_SHA256 ROOT_LENGTH SIGNIN_PID");
+    Console.Error.WriteLine("       LocalDriveV2.WinSpd cloud-read|cloud-write|cloud-resume|cloud-publish CACHE_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BYTES PIPE_GUID ROOT_SHA256 ROOT_LENGTH SIGNIN_PID");
     return 2;
 }
 
@@ -25,8 +26,13 @@ try
 {
     const int chunkBytes = 262144;
     var options = new BoundedArenaOptions(arenaPath, budget, logical, chunkBytes);
-    await using var cloud = cloudRead ? await CloudBlockReader.OpenFreshAsync(pipeName!, serverPid, options, id, receipt!) : null;
+    await using var cloud = cloudRead ? await CloudBlockReader.OpenFreshAsync(pipeName!, serverPid, options, id, receipt!, writable, operation is "cloud-resume" or "cloud-publish") : null;
     await using var store = cloudRead ? null : operation == "create" ? await ArenaChunkStore.CreateAsync(options) : await ArenaChunkStore.OpenAsync(options);
+    if (operation == "cloud-publish")
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { published = cloud!.Publish() }));
+        return 0;
+    }
     if (operation == "inspect")
     {
         Console.WriteLine(JsonSerializer.Serialize(new { reservedBytes = store!.AllocatedBytes, occupiedChunkBytes = store.GetWriteMetrics().OccupiedBytes }));
@@ -41,7 +47,20 @@ try
         return 1;
     }
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; host.Shutdown(); };
-    Console.WriteLine(JsonSerializer.Serialize(new { volumeId = id, productId = disk.ProductId, logical, budget, allocated = cloud?.AllocatedBytes ?? store!.AllocatedBytes, mappedChunks = cloud?.MappedChunks, cloudRead }));
+    Console.WriteLine(JsonSerializer.Serialize(new { volumeId = id, productId = disk.ProductId, logical, budget, allocated = cloud?.AllocatedBytes ?? store!.AllocatedBytes, mappedChunks = cloud?.MappedChunks, cloudRead, writable }));
+    if (cloud?.Writable == true)
+    {
+        _ = Task.Run(() =>
+        {
+            while (Console.ReadLine() is { } command)
+            {
+                if (command == "shutdown") { host.Shutdown(); break; }
+                if (command != "publish") continue;
+                try { Console.WriteLine(JsonSerializer.Serialize(new { published = cloud.Publish() })); }
+                catch (Exception ex) { Console.WriteLine(JsonSerializer.Serialize(new { publicationError = ex.GetBaseException().Message })); }
+            }
+        });
+    }
     host.Wait();
     return 0;
 }
@@ -67,30 +86,57 @@ internal sealed class ArenaDisk(ArenaChunkStore? store, CloudBlockReader? cloud,
         // One 4K sector per callback guarantees no request crosses a COW chunk.
         host.MaxTransferLength = BlockBytes;
         host.CacheSupported = false;
-        host.WriteProtected = cloud is not null;
+        host.WriteProtected = cloud is { Writable: false };
         host.UnmapSupported = false;
     }
 
     public override void Read(byte[] buffer, ulong lba, uint blocks, bool flush, ref StorageUnitStatus status)
     {
-        if (!TryLocate(lba, blocks, buffer.Length, ref status, out long index, out int offset)) return;
-        if (cloud is not null) cloud.ReadWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
-        else
+        try
         {
-            if (flush) store!.FlushDurable();
-            store!.ReadWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+            if (!TryLocate(lba, blocks, buffer.Length, ref status, out long index, out int offset)) return;
+            if (cloud is not null) cloud.ReadWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+            else
+            {
+                if (flush) store!.FlushDurable();
+                store!.ReadWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+            }
         }
+        catch (IOException) { status.SetSense(0x03, 0x11); }
+        catch (Exception) { status.SetSense(0x04, 0x44); }
     }
 
     public override void Write(byte[] buffer, ulong lba, uint blocks, bool flush, ref StorageUnitStatus status)
     {
-        if (!TryLocate(lba, blocks, buffer.Length, ref status, out long index, out int offset)) return;
-        if (cloud is not null) { status.SetSense(7, 0x27); return; }
-        // The engine flushes payload and the WAL commit marker before returning.
-        store!.WriteWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+        try
+        {
+            if (!TryLocate(lba, blocks, buffer.Length, ref status, out long index, out int offset)) return;
+            if (cloud is not null)
+            {
+                if (!cloud.Writable) { status.SetSense(0x07, 0x27); return; }
+                cloud.WriteWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+                if (flush) cloud.FlushDurable();
+                return;
+            }
+            // The engine flushes payload and the WAL commit marker before returning.
+            store!.WriteWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
+            if (flush) store.FlushDurable();
+        }
+        catch (StoreCapacityException) { status.SetSense(0x0D, 0x0C); }
+        catch (IOException) { status.SetSense(0x03, 0x0C); }
+        catch (Exception) { status.SetSense(0x04, 0x44); }
     }
 
-    public override void Flush(ulong lba, uint blocks, ref StorageUnitStatus status) => store?.FlushDurable();
+    public override void Flush(ulong lba, uint blocks, ref StorageUnitStatus status)
+    {
+        try
+        {
+            if (cloud is not null) cloud.FlushDurable();
+            else store!.FlushDurable();
+        }
+        catch (IOException) { status.SetSense(0x03, 0x0C); }
+        catch (Exception) { status.SetSense(0x04, 0x44); }
+    }
 
     public override void Unmap(UnmapDescriptor[] descriptors, ref StorageUnitStatus status) => status.SetSense(5, 0x20);
 

@@ -17,22 +17,12 @@ public static class ArenaCloudCheckpoint
         CheckOptions(options, volume);
         await using var arena = await ArenaChunkStore.OpenAsync(options, ct);
         var chunks = arena.GetMappedChunks();
-        if (chunks.Length > (ObjectLimit - HeaderBytes) / EntryBytes) throw new StoreCapacityException("Cloud checkpoint exceeds the single-root manifest limit");
-        var root = new byte[HeaderBytes + EntryBytes * chunks.Length];
-        BinaryPrimitives.WriteUInt32LittleEndian(root, Magic);
-        volume.TryWriteBytes(root.AsSpan(4, 16));
-        BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(20), options.LogicalCapacityBytes);
-        BinaryPrimitives.WriteInt32LittleEndian(root.AsSpan(28), options.ChunkBytes);
-        BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(32), arena.Sequence);
-        BinaryPrimitives.WriteInt32LittleEndian(root.AsSpan(40), chunks.Length);
+        var root = BuildManifest(options, volume, arena.Sequence, chunks);
         var uploaded = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < chunks.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
             var (index, hash) = chunks[i];
-            var offset = HeaderBytes + i * EntryBytes;
-            BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(offset), index);
-            Convert.FromHexString(hash).CopyTo(root, offset + 8);
             if (uploaded.Add(hash))
             {
                 var data = arena.ReadChunk(index);
@@ -66,6 +56,25 @@ public static class ArenaCloudCheckpoint
         }
         ct.ThrowIfCancellationRequested();
         Directory.Move(staging, target);
+    }
+
+    internal static byte[] BuildManifest(BoundedArenaOptions options, Guid volume, long sequence, (long Index, string Hash)[] chunks)
+    {
+        if (chunks.Length > (ObjectLimit - HeaderBytes) / EntryBytes) throw new StoreCapacityException("Cloud checkpoint exceeds the single-root manifest limit");
+        var root = new byte[HeaderBytes + EntryBytes * chunks.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(root, Magic);
+        volume.TryWriteBytes(root.AsSpan(4, 16));
+        BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(20), options.LogicalCapacityBytes);
+        BinaryPrimitives.WriteInt32LittleEndian(root.AsSpan(28), options.ChunkBytes);
+        BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(32), sequence);
+        BinaryPrimitives.WriteInt32LittleEndian(root.AsSpan(40), chunks.Length);
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            var offset = HeaderBytes + i * EntryBytes;
+            BinaryPrimitives.WriteInt64LittleEndian(root.AsSpan(offset), chunks[i].Index);
+            Convert.FromHexString(chunks[i].Hash).CopyTo(root, offset + 8);
+        }
+        return root;
     }
 
     private static void CheckOptions(BoundedArenaOptions options, Guid volume)

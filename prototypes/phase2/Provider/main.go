@@ -203,7 +203,7 @@ func (h *helper) put(p []byte, verifyOnly bool) []byte {
 	path := "/LocalDriveV2Research/" + h.run + "/" + h.volume + "/" + string(p[:64]) + "-" + strconv.Itoa(len(p)-64)
 	h.transferHost, h.transferTrace = "", ""
 	code := h.putVerified(path, p[64:], verifyOnly)
-	if (code == 29 || code >= 30) && h.transferTrace != "" {
+	if (code == 21 || code >= 29) && h.transferTrace != "" {
 		return append([]byte{code}, h.transferTrace...)
 	}
 	if (code == 14 || code == 22) && validHost(h.transferHost) {

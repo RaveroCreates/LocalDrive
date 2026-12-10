@@ -109,7 +109,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         System.Text.Encoding.ASCII.GetBytes(key.Sha256.ToLowerInvariant(), request);
         content.CopyTo(request.AsMemory(64));
         var reply = await RoundTripAsync(op, request, 768, ct).ConfigureAwait(false);
-        if (reply.Length > 1 && reply[0] is >= 29 and <= 33)
+        if (reply.Length > 1 && (reply[0] is 21 or >= 29 and <= 33))
         {
             if (ReadSafeTrace(reply) is { } trace) throw new TeraBoxWriteException(reply[0], trace);
         }
@@ -205,7 +205,7 @@ public sealed class TeraBoxWriteException(byte code, string? host = null) : IOEx
     18 => "TeraBox did not finish immutable object creation with the expected MD5.",
     19 => "TeraBox did not return exact metadata after object creation.",
     20 => "The V1 backend could not open the uploaded object for readback.",
-    21 => "The uploaded object failed readback length or SHA-256 verification.",
+    21 => "The uploaded object failed readback length or SHA-256 verification." + (host is null ? "" : " " + host),
     22 => $"The V1 backend returned an unapproved download URL{(host is null ? "" : ": " + host)}. No download was attempted.",
     23 => "The V1 backend tried a route outside the transfer policy.",
     24 => "The browser provided no matching cookie for a required transfer route.",

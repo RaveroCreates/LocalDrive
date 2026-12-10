@@ -103,6 +103,7 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 		return status
 	}
 	if sha256.Sum256(data) != sha256.Sum256(payload) {
+		note("readback SHA-256 mismatch after exact length")
 		return 21
 	}
 	return 0
@@ -161,6 +162,12 @@ func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDow
 	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, int64(size)+1))
 	if err != nil || len(data) != size {
+		note(fmt.Sprintf("readback bytes %d expected %d", len(data), size))
+		if ctx.Err() != nil {
+			note("transfer deadline elapsed")
+		} else if err != nil {
+			note("readback stream failed")
+		}
 		return nil, 21
 	}
 	return data, 0

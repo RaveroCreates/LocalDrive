@@ -1,0 +1,301 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using LocalDriveV2.Core;
+using LocalDriveV2.Core.Provider;
+
+internal static class CloudOverlayTests
+{
+    public static async Task<int> RunAsync()
+    {
+        const int chunk = 256 * 1024;
+        const long logical = 64L * 1024 * 1024;
+        var root = Path.Combine(Path.GetTempPath(), "LocalDriveV2Tests", Guid.NewGuid().ToString("N"));
+        var source = Path.Combine(root, "source");
+        var cache = Path.Combine(root, "cache");
+        var volume = Guid.NewGuid();
+        var options = new BoundedArenaOptions(source, 64L * 1024 * 1024, logical, chunk);
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        var remote = new MemoryTransport();
+        var expected = new Dictionary<long, (int Offset, byte[] Data)>();
+        try
+        {
+            await using (var arena = await ArenaChunkStore.CreateAsync(options))
+            {
+                var original = Pattern(chunk, 31);
+                arena.WriteChunk(0, original);
+            }
+            var originalReceipt = await ArenaCloudCheckpoint.PublishAsync(options, volume, remote, CancellationToken.None);
+            var originalRoot = await remote.ReadCheckedAsync(originalReceipt);
+            ContentObjectKey? currentReceipt = null;
+
+                var cacheGeometry = BoundedArena.ComputeLayout(new BoundedArenaOptions(cache, 64L * 1024 * 1024, logical, chunk));
+                var writableOptions = new BoundedArenaOptions(cache, cacheGeometry.FixedBytes + 2L * chunk + 64 * 1024, logical, chunk);
+                var (reader, server, cancellation) = await OpenAsync(remote, writableOptions, volume, originalReceipt, writable: true, resume: false);
+                try
+                {
+                    await using (reader)
+                    {
+                        var bytes = new byte[chunk];
+                    reader.ReadWithinChunk(0, 0, bytes);
+                    Require(bytes.SequenceEqual(Pattern(chunk, 31)), "writable mount reads original cloud data");
+
+                    var changed = Pattern(chunk, 57);
+                    var partial = changed.AsSpan(4093, 8192).ToArray();
+                    reader.WriteWithinChunk(0, 4093, partial);
+                    expected[0] = (4093, partial);
+                    var readback = new byte[partial.Length];
+                    reader.ReadWithinChunk(0, 4093, readback);
+                    Require(readback.SequenceEqual(partial), "dirty partial write reads locally");
+                    var first = Pattern(chunk, 83).AsSpan(0, 4096).ToArray();
+                    reader.WriteWithinChunk(1, 0, first);
+                    expected[1] = (0, first);
+                    for (var index = 2; index < 8; index++)
+                    {
+                        var unique = new byte[4096];
+                        RandomNumberGenerator.Fill(unique);
+                        reader.WriteWithinChunk(index, index * 4096, unique);
+                        expected[index] = (index * 4096, unique);
+                    }
+                    reader.FlushDurable();
+                    Require(reader.PendingChunkCount == 0, "automatic sync reclaims cache after writes exceed capacity");
+                    currentReceipt = reader.BaseReceipt;
+                    Require(currentReceipt != originalReceipt, "write creates a new immutable root");
+                    var finalRootBytes = await remote.ReadCheckedAsync(currentReceipt!);
+                    Require(ArenaCloudCheckpoint.ParseVerifiedMapping(finalRootBytes, options, volume, currentReceipt!).Length == 8,
+                        "root contains the original chunk and all seven updated chunks");
+                    }
+                }
+                finally { await StopServerAsync(server, cancellation); }
+
+            var committedReceipt = CloudBlockReader.ReadBoundReceipt(writableOptions, volume);
+            var currentRoot = await remote.ReadCheckedAsync(committedReceipt);
+            var savedOriginalRoot = originalRoot.ToArray();
+            var savedCurrentRoot = currentRoot.ToArray();
+            Require(!committedReceipt.Equals(originalReceipt), "published receipt differs from prior root");
+            var readOriginalAgain = await remote.ReadCheckedAsync(originalReceipt);
+            Require(savedOriginalRoot.SequenceEqual(readOriginalAgain), "prior checkpoint remains recoverable");
+
+            var (resumed, resumedServer, resumedCancellation) = await OpenAsync(remote, writableOptions, volume, committedReceipt, writable: true, resume: true);
+            await using (resumed)
+            {
+                foreach (var (index, expectedBlock) in expected)
+                {
+                    var bytes = new byte[expectedBlock.Data.Length];
+                    resumed.ReadWithinChunk(index, expectedBlock.Offset, bytes);
+                    Require(bytes.SequenceEqual(expectedBlock.Data), $"chunk {index} survives local reopen and cloud publication");
+                }
+                var repeated = resumed.Publish();
+                Require(repeated.Equals(committedReceipt), "repeating publication is idempotent");
+            }
+            await StopServerAsync(resumedServer, resumedCancellation);
+            var readCurrentAgain = await remote.ReadCheckedAsync(committedReceipt);
+            Require(savedCurrentRoot.SequenceEqual(readCurrentAgain), "published root remains readable after resume");
+
+            await TestInterruptedPublicationAsync(remote, writableOptions, volume, committedReceipt);
+            await TestKilledDirtyWriteAsync(remote, writableOptions, volume, committedReceipt);
+            Console.WriteLine("cloud-overlay write/publish/resume/prior-root passed");
+            return 22;
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            if (File.Exists(cache + ".cloud-base")) File.Delete(cache + ".cloud-base");
+            if (File.Exists(cache + ".cloud-base.pending")) File.Delete(cache + ".cloud-base.pending");
+            if (File.Exists(cache + ".cloud-receipt.json.new")) File.Delete(cache + ".cloud-receipt.json.new");
+        }
+    }
+
+    private static async Task TestKilledDirtyWriteAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
+    {
+        var cachePath = template.DirectoryPath + "-killed";
+        var options = template with { DirectoryPath = cachePath };
+        var (initial, initialServer, initialCancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: false);
+        await initial.DisposeAsync();
+        await StopServerAsync(initialServer, initialCancellation);
+
+        using var child = StartDirtyChild(options, index: 40, seed: 119);
+        try
+        {
+            var ready = await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Require(ready == "LOCAL COMMIT ACK", "child acknowledged locally durable dirty write");
+        }
+        finally
+        {
+            if (!child.HasExited) child.Kill();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        }
+
+        var (recovered, server, cancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: true);
+        try
+        {
+            await using (recovered)
+            {
+                Require(recovered.PendingChunkCount == 1, "killed process dirty mapping replays on reopen");
+                recovered.FlushDurable();
+                Require(recovered.PendingChunkCount == 0, "recovered write synchronizes and releases its slot");
+                var bytes = new byte[CloudBlockPipe.ChunkBytes];
+                recovered.ReadWithinChunk(40, 0, bytes);
+                Require(bytes.SequenceEqual(Pattern(CloudBlockPipe.ChunkBytes, 119)), "killed process data hashes back exactly");
+            }
+        }
+        finally { await StopServerAsync(server, cancellation); }
+        if (File.Exists(cachePath + ".cloud-base")) File.Delete(cachePath + ".cloud-base");
+        if (File.Exists(cachePath + ".cloud-base.pending")) File.Delete(cachePath + ".cloud-base.pending");
+        if (Directory.Exists(cachePath)) Directory.Delete(cachePath, recursive: true);
+    }
+
+    public static async Task DirtyChildAsync(string root, long budget, long logical, int chunk, long index, byte seed)
+    {
+        var data = Pattern(chunk, seed);
+        await using var store = await ArenaChunkStore.OpenAsync(new BoundedArenaOptions(root, budget, logical, chunk));
+        store.WriteChunk(index, data);
+        Console.WriteLine("LOCAL COMMIT ACK");
+        Console.Out.Flush();
+        Thread.Sleep(Timeout.Infinite);
+    }
+
+    private static Process StartDirtyChild(BoundedArenaOptions options, long index, byte seed)
+    {
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Test process path unavailable");
+        var start = new ProcessStartInfo(executable) { RedirectStandardOutput = true, UseShellExecute = false };
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
+        start.ArgumentList.Add("--cloud-overlay-dirty-child");
+        start.ArgumentList.Add(options.DirectoryPath);
+        start.ArgumentList.Add((options.BudgetBytes - 64 * 1024).ToString());
+        start.ArgumentList.Add(options.LogicalCapacityBytes.ToString());
+        start.ArgumentList.Add(options.ChunkBytes.ToString());
+        start.ArgumentList.Add(index.ToString());
+        start.ArgumentList.Add(seed.ToString());
+        return Process.Start(start) ?? throw new InvalidOperationException("Could not start dirty-write child");
+    }
+
+    private static async Task TestInterruptedPublicationAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
+    {
+        var cachePath = template.DirectoryPath + "-interrupted";
+        var options = template with { DirectoryPath = cachePath };
+        var payload = new byte[4096];
+        RandomNumberGenerator.Fill(payload);
+        remote.FailAfterManifestCommit = true;
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: false);
+        try
+        {
+            await using (reader)
+            {
+                reader.WriteWithinChunk(20, 0, payload);
+                try { reader.FlushDurable(); throw new InvalidOperationException("Expected interrupted root response"); }
+                catch (IOException) { }
+                Require(reader.PendingChunkCount == 1, "lost root response preserves dirty data");
+                Require(reader.BaseReceipt.Equals(baseReceipt), "unconfirmed root does not advance local authority");
+            }
+        }
+        finally { await StopServerAsync(server, cancellation); }
+
+        remote.FailAfterManifestCommit = false;
+        var (resumed, resumedServer, resumedCancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: true);
+        try
+        {
+            await using (resumed)
+            {
+                Require(resumed.PendingChunkCount == 1, "interrupted publication replays dirty data after reopen");
+                resumed.FlushDurable();
+                Require(resumed.PendingChunkCount == 0, "retry commits root and reclaims dirty slot");
+                var actual = new byte[payload.Length];
+                resumed.ReadWithinChunk(20, 0, actual);
+                Require(actual.SequenceEqual(payload), "retried publication preserves exact bytes");
+            }
+        }
+        finally { await StopServerAsync(resumedServer, resumedCancellation); }
+        if (File.Exists(cachePath + ".cloud-base")) File.Delete(cachePath + ".cloud-base");
+        if (File.Exists(cachePath + ".cloud-base.pending")) File.Delete(cachePath + ".cloud-base.pending");
+        if (Directory.Exists(cachePath)) Directory.Delete(cachePath, recursive: true);
+    }
+
+    private static async Task<(CloudBlockReader Reader, Task Server, CancellationTokenSource Cancellation)> OpenAsync(
+        MemoryTransport remote, BoundedArenaOptions options, Guid volume, ContentObjectKey receipt, bool writable, bool resume)
+    {
+        var name = Guid.NewGuid().ToString("N");
+        var cancellation = new CancellationTokenSource();
+        var server = CloudBlockPipe.ServeAsync(name, options, volume, receipt, remote, (_, _) => { }, cancellation.Token, writable);
+        try
+        {
+            var reader = await CloudBlockReader.OpenFreshAsync(name, (uint)Environment.ProcessId, options, volume, receipt, writable, resume);
+            return (reader, server, cancellation);
+        }
+        catch
+        {
+            cancellation.Cancel();
+            try { await server; } catch (OperationCanceledException) { }
+            cancellation.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task StopServerAsync(Task server, CancellationTokenSource cancellation)
+    {
+        cancellation.Cancel();
+        try { await server.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        cancellation.Dispose();
+    }
+
+    private static ContentObjectKey ReadReceipt(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return System.Text.Json.JsonSerializer.Deserialize<ContentObjectKey>(stream) ?? throw new InvalidDataException("Missing published receipt");
+    }
+
+    private static byte[] Pattern(int count, byte seed)
+    {
+        var data = new byte[count];
+        for (var i = 0; i < data.Length; i++) data[i] = unchecked((byte)(seed + i * 31));
+        return data;
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException("FAIL " + message);
+    }
+
+    private sealed class MemoryTransport : IObjectTransport
+    {
+        private readonly ConcurrentDictionary<ContentObjectKey, byte[]> _objects = new();
+        public bool FailAfterManifestCommit { get; set; }
+
+        public Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!_objects.TryGetValue(key, out var bytes) || offset < 0 || length < 0 || offset > bytes.Length || length > bytes.Length - offset)
+                throw new IOException("Object or range unavailable");
+            return Task.FromResult<ReadOnlyMemory<byte>>(bytes.AsMemory((int)offset, length).ToArray());
+        }
+
+        public Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var bytes = content.ToArray();
+            if (bytes.Length != key.Length || Convert.ToHexStringLower(SHA256.HashData(bytes)) != key.Sha256)
+                throw new StoreIntegrityException("Content key mismatch");
+            if (!_objects.TryAdd(key, bytes) && !_objects[key].AsSpan().SequenceEqual(bytes))
+                throw new StoreIntegrityException("Immutable key collision");
+            if (FailAfterManifestCommit && bytes.Length < 256 * 1024)
+            {
+                FailAfterManifestCommit = false;
+                throw new IOException("Injected lost manifest response after remote commit");
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteUnreferencedAsync(ContentObjectKey key, ObjectOwnership ownership, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async Task<byte[]> ReadCheckedAsync(ContentObjectKey key)
+        {
+            var bytes = await ReadRangeAsync(key, 0, checked((int)key.Length));
+            if (Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) != key.Sha256) throw new StoreIntegrityException("Remote hash mismatch");
+            return bytes.ToArray();
+        }
+    }
+}

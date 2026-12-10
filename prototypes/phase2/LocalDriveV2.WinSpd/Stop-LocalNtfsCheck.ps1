@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product,[switch]$Restored,[switch]$OnDemand)
+param([Parameter(Mandatory)][ValidatePattern('^LDV2-[a-f0-9]{10}$')][string]$Product,[switch]$Restored,[switch]$OnDemand,[switch]$Writable)
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run in an elevated Windows PowerShell.' }
@@ -7,8 +7,8 @@ $cache = Join-Path $root '.pi\research-cache'
 $run = Join-Path $cache $Product
 $info = Get-Content -LiteralPath (Join-Path $run 'host.jsonl') -TotalCount 1 | ConvertFrom-Json
 $id = [guid]$info.volumeId
-if ($Restored -and $OnDemand) { throw 'Select one arena to dismount.' }
-$arena = Join-Path $run $(if ($OnDemand) { 'on-demand-cache' } elseif ($Restored) { 'restored-arena' } else { 'arena' })
+if (@(@($Restored,$OnDemand,$Writable) | Where-Object { $_ }).Count -gt 1) { throw 'Select one arena to dismount.' }
+$arena = Join-Path $run $(if ($OnDemand) { 'on-demand-cache' } elseif ($Restored) { 'restored-arena' } elseif ($Writable) { 'writable-cache' } else { 'arena' })
 $exe = Join-Path $cache 'dotnet-10.0.405\dotnet.exe'
 $app = Join-Path $PSScriptRoot 'bin\Release\net10.0-windows\LocalDriveV2.WinSpd.dll'
 if ($info.productId -ne $Product -or $Product -ne ('LDV2-' + $id.ToString('N').Substring(0,10))) { throw 'Invalid test run identity.' }
@@ -26,6 +26,15 @@ $disk = Get-OwnedDisk
 $parts = @(Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' -and $_.Guid -and !$_.IsBoot -and !$_.IsSystem })
 if ($parts.Count -ne 1) { throw 'Expected one disposable basic partition.' }
 $part = $parts[0]
+if ($Writable -and $part.IsOffline -and !$part.AccessPaths -and !$part.DriveLetter) {
+    $current = Get-OwnedDisk
+    $currentPartition = @(Get-Partition -DiskNumber $current.Number | Where-Object { $_.Guid -eq $part.Guid -and $_.IsOffline -and !$_.AccessPaths -and !$_.DriveLetter })
+    if ($current.Path -ne $disk.Path -or $currentPartition.Count -ne 1 -or $process.HasExited) { throw 'Offline volume identity changed.' }
+    $process.Kill()
+    if (!$process.WaitForExit(5000)) { throw 'The offline host did not exit.' }
+    "Stopped the already-offline disposable WinSpd disk ($Product); dirty arena preserved."
+    return
+}
 $volume = Get-Volume -Partition $part
 if (!$volume.DriveLetter -or $volume.FileSystem -ne 'NTFS' -or $volume.DriveLetter -ne $part.DriveLetter) { throw 'Expected a mounted disposable NTFS volume.' }
 Add-Type -Namespace LocalDriveVerification -Name StopVolume -MemberDefinition @'
