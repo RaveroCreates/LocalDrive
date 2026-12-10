@@ -1,0 +1,371 @@
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxObject = 16 * 1024 * 1024
+const maxControl = 64 * 1024
+const protocolVersion = 2
+const magic = 0x3156424c
+const maxTransfer = 512 * 1024 * 1024
+const disposableHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+var errUnapprovedDownload = errors.New("unapproved download destination")
+
+const providerUserAgent = "terabox;1.42.2.150;PC;PC-Windows;10.0.22631;WindowsTeraBox"
+
+type loginResult byte
+
+const (
+	loginOK loginResult = iota
+	loginInvalid
+	loginNetwork
+	loginRejected
+	loginForbidden
+	loginThrottled
+	loginChallenge
+	loginProtocol
+	loginRedirect
+	loginRootRejected
+)
+
+func (loginResult) Error() string { return "provider request failed" }
+
+func classifyLogin(errno *int) loginResult {
+	if errno == nil {
+		return loginProtocol
+	}
+	switch *errno {
+	case 0:
+		return loginOK
+	case -6:
+		return loginRejected
+	case 4000023, 450016:
+		return loginChallenge
+	default:
+		return loginProtocol
+	}
+}
+
+func main() {
+	if err := run(); err != nil && !errors.Is(err, io.EOF) {
+		os.Exit(1)
+	}
+}
+
+type helper struct {
+	in                  *bufio.Reader
+	out                 *os.File
+	client              *http.Client
+	origin, run, volume string
+	cookies             map[string]map[string]string
+	charged             int64
+	initialized         bool
+	disposableFixture   bool
+}
+
+func run() error {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DisableCompression = true
+	transport.MaxResponseHeaderBytes = 64 * 1024
+	transport.ResponseHeaderTimeout = 10 * time.Second
+	defer transport.CloseIdleConnections()
+	h := &helper{in: bufio.NewReader(os.Stdin), out: os.Stdout, client: &http.Client{
+		Transport: transport, Timeout: 15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	for {
+		typ, id, payload, err := readFrame(h.in)
+		if err != nil {
+			return err
+		}
+		var reply []byte
+		switch typ {
+		case 1:
+			reply = h.initialize(payload)
+		case 2:
+			reply = h.read(payload)
+		case 3, 4:
+			reply = []byte{1}
+		default:
+			reply = []byte{1}
+		}
+		if err := writeFrame(h.out, typ, id, reply); err != nil {
+			return err
+		}
+	}
+}
+
+type initRequest struct {
+	RunID             string                       `json:"runId"`
+	VolumeID          string                       `json:"volumeId"`
+	Origin            string                       `json:"origin"`
+	Cookies           map[string]map[string]string `json:"cookies"`
+	DisposableFixture bool                         `json:"disposableFixture"`
+}
+
+func approvedOrigin(origin string) bool {
+	switch origin {
+	case "https://www.terabox.com", "https://terabox.com", "https://www.1024terabox.com", "https://1024terabox.com", "https://dm.1024terabox.com":
+		return true
+	}
+	return false
+}
+
+func (h *helper) initialize(p []byte) []byte {
+	var init initRequest
+	if h.initialized || len(p) > maxControl || json.Unmarshal(p, &init) != nil || !safePart(init.RunID) ||
+		!safePart(init.VolumeID) || !approvedOrigin(init.Origin) || len(init.Cookies) > 5 {
+		return []byte{byte(loginInvalid)}
+	}
+	for origin, routes := range init.Cookies {
+		if !approvedOrigin(origin) {
+			return []byte{byte(loginInvalid)}
+		}
+		for path, cookie := range routes {
+			switch path {
+			case "/", "/api/check/login", "/api/list", "/api/filemetas":
+			default:
+				return []byte{byte(loginInvalid)}
+			}
+			if len(cookie) == 0 || len(cookie) > 8*1024 || strings.ContainsAny(cookie, "\r\n\x00") {
+				return []byte{byte(loginInvalid)}
+			}
+		}
+	}
+	cookie := init.Cookies[init.Origin]["/api/check/login"]
+	if cookie == "" {
+		return []byte{byte(loginInvalid)}
+	}
+	h.origin, h.cookies = init.Origin, init.Cookies
+	if result := h.verifyLogin(cookie); result != loginOK {
+		h.cookies = nil
+		return []byte{byte(result)}
+	}
+	h.run, h.volume = init.RunID, init.VolumeID
+	h.disposableFixture = init.DisposableFixture
+	h.initialized = true
+	return []byte{byte(loginOK)}
+}
+
+func (h *helper) read(p []byte) []byte {
+	if !h.initialized {
+		return []byte{1}
+	}
+	parts := strings.Split(string(p), "\n")
+	if len(parts) != 4 {
+		return []byte{1}
+	}
+	sha, err := parseHash(parts[0])
+	if err != nil {
+		return []byte{1}
+	}
+	total, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || total <= 0 || total > maxObject {
+		return []byte{1}
+	}
+	off, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil {
+		return []byte{1}
+	}
+	want, err := strconv.Atoi(parts[3])
+	if err != nil || off < 0 || want <= 0 || off > total || int64(want) > total-off {
+		return []byte{1}
+	}
+	objectPath := "/LocalDriveV2Research/" + h.run + "/" + h.volume + "/" + sha + "-" + strconv.FormatInt(total, 10)
+	if h.disposableFixture {
+		if sha != disposableHash || total != 3 || off != 0 || want != 3 || h.charged != 0 {
+			return []byte{1}
+		}
+		objectPath = "/LocalDriveV2Research/" + h.run + "-" + sha + "-3"
+	}
+	if total+1 > maxTransfer-h.charged {
+		return []byte{1}
+	}
+	h.charged += total + 1
+	link, size, err := h.lookup(objectPath)
+	if errors.Is(err, errUnapprovedDownload) {
+		return []byte{2}
+	}
+	if err != nil || size != total {
+		return []byte{3}
+	}
+	req, err := http.NewRequest(http.MethodGet, link, nil)
+	if err != nil {
+		return []byte{1}
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", "bytes=0-"+strconv.FormatInt(total-1, 10))
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return []byte{1}
+	}
+	defer resp.Body.Close()
+	encoding := resp.Header.Get("Content-Encoding")
+	if resp.StatusCode != http.StatusPartialContent || (encoding != "" && encoding != "identity") ||
+		resp.Header.Get("Content-Range") != fmt.Sprintf("bytes 0-%d/%d", total-1, total) ||
+		(resp.ContentLength != -1 && resp.ContentLength != total) {
+		return []byte{1}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, total+1))
+	if err != nil || int64(len(body)) != total {
+		return []byte{1}
+	}
+	digest := sha256.Sum256(body)
+	if !bytesEqual(digest[:], sha) {
+		return []byte{1}
+	}
+	out := make([]byte, 9+want)
+	out[0] = 0
+	putInt64(out[1:], off)
+	copy(out[9:], body[off:off+int64(want)])
+	return out
+}
+
+func (h *helper) lookup(objectPath string) (string, int64, error) {
+	target, _ := json.Marshal([]string{objectPath})
+	var result struct {
+		Errno *int `json:"errno"`
+		Info  []struct {
+			Errno     *int   `json:"errno"`
+			Path      string `json:"path"`
+			Size      int64  `json:"size"`
+			Directory int    `json:"isdir"`
+			Link      string `json:"dlink"`
+		} `json:"info"`
+	}
+	args := url.Values{"target": {string(target)}, "dlink": {"1"}}
+	cookie := h.cookies[h.origin]["/api/filemetas"]
+	if cookie == "" {
+		return "", 0, errors.New("no browser cookie was scoped to object metadata")
+	}
+	if err := h.apiGet("/api/filemetas", cookie, args, &result); err != nil || result.Errno == nil || *result.Errno != 0 || len(result.Info) != 1 {
+		return "", 0, errors.New("object metadata unavailable")
+	}
+	item := result.Info[0]
+	if (item.Errno != nil && *item.Errno != 0) || item.Path != objectPath || item.Directory != 0 || item.Size <= 0 {
+		return "", 0, errors.New("object metadata did not match exact key")
+	}
+	link, err := url.Parse(item.Link)
+	if err != nil || link.Scheme != "https" || link.Host != strings.TrimPrefix(h.origin, "https://") || link.User != nil || link.Fragment != "" {
+		return "", 0, errUnapprovedDownload
+	}
+	return link.String(), item.Size, nil
+}
+
+func (h *helper) apiGet(path, cookie string, query url.Values, output any) error {
+	if query == nil {
+		query = make(url.Values)
+	}
+	query.Set("app_id", "250528")
+	query.Set("channel", "dubox")
+	query.Set("clienttype", "0")
+	req, err := http.NewRequest(http.MethodGet, h.origin+path+"?"+query.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", providerUserAgent)
+	req.Header.Set("Referer", h.origin)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return loginNetwork
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return loginRejected
+	case http.StatusForbidden:
+		return loginForbidden
+	case http.StatusTooManyRequests:
+		return loginThrottled
+	default:
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return loginRedirect
+		}
+		return loginProtocol
+	}
+	encoding := resp.Header.Get("Content-Encoding")
+	if (encoding != "" && encoding != "identity") || resp.ContentLength > 1<<20 {
+		return loginProtocol
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, output) != nil {
+		return loginProtocol
+	}
+	return nil
+}
+func safePart(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+func parseHash(s string) (string, error) {
+	if len(s) != 64 {
+		return "", errors.New("hash")
+	}
+	_, e := hex.DecodeString(s)
+	return strings.ToLower(s), e
+}
+func bytesEqual(a []byte, s string) bool { return hex.EncodeToString(a) == s }
+func putInt64(b []byte, n int64)         { binary.LittleEndian.PutUint64(b, uint64(n)) }
+func readFrame(r *bufio.Reader) (byte, uint32, []byte, error) {
+	h := make([]byte, 16)
+	if _, e := io.ReadFull(r, h); e != nil {
+		return 0, 0, nil, e
+	}
+	if binary.LittleEndian.Uint32(h) != magic || binary.LittleEndian.Uint16(h[4:]) != protocolVersion || h[7] != 0 {
+		return 0, 0, nil, errors.New("frame")
+	}
+	n := binary.LittleEndian.Uint32(h[8:])
+	if n > maxControl {
+		return 0, 0, nil, errors.New("frame size")
+	}
+	p := make([]byte, n)
+	_, e := io.ReadFull(r, p)
+	return h[6], uint32(h[12]) | uint32(h[13])<<8 | uint32(h[14])<<16 | uint32(h[15])<<24, p, e
+}
+func writeFrame(w io.Writer, t byte, id uint32, p []byte) error {
+	h := make([]byte, 16)
+	h[0] = byte(magic & 0xff)
+	h[1] = byte((magic >> 8) & 0xff)
+	h[2] = byte((magic >> 16) & 0xff)
+	h[3] = byte((magic >> 24) & 0xff)
+	h[4] = protocolVersion
+	h[6] = t
+	n := uint32(len(p))
+	for i := 0; i < 4; i++ {
+		h[8+i] = byte(n >> uint(8*i))
+		h[12+i] = byte(id >> uint(8*i))
+	}
+	if _, err := w.Write(h); err != nil {
+		return err
+	}
+	_, err := w.Write(p)
+	return err
+}

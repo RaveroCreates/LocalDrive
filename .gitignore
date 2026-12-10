@@ -16,3 +16,6 @@ WORK_CHECKPOINT.md
 .pi/research-cache/
 graphify-out/
 prototypes/__pycache__/
+prototypes/phase2/**/bin/
+prototypes/phase2/**/obj/
+prototypes/phase2/results/

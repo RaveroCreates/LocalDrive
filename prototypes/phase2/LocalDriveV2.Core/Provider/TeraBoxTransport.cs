@@ -1,0 +1,166 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace LocalDriveV2.Core.Provider;
+
+/// <summary>Bounded, private-pipe client for the pinned TeraBox helper. It never opens a network connection itself.</summary>
+public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
+{
+    private const int ProtocolVersion = 2, MaxControl = 64 * 1024, MaxChunk = 16 * 1024 * 1024;
+    public static bool IsSupportedOrigin(string origin) => origin is "https://www.terabox.com" or "https://terabox.com"
+        or "https://www.1024terabox.com" or "https://1024terabox.com" or "https://dm.1024terabox.com";
+    private readonly Process _helper;
+    private readonly Stream _input;
+    private readonly Stream _output;
+    private readonly SemaphoreSlim _admission = new(1, 1);
+    private int _requestId;
+    private bool _disposed;
+
+    private TeraBoxTransport(Process helper)
+    {
+        _helper = helper;
+        _input = helper.StandardOutput.BaseStream;
+        _output = helper.StandardInput.BaseStream;
+    }
+
+    public static async Task<TeraBoxTransport> StartAsync(string helperPath, string runId, string volumeId,
+        string domain, IReadOnlyDictionary<string, Dictionary<string, string>> cookies, CancellationToken ct = default, bool disposableFixture = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(helperPath) || !Path.IsPathFullyQualified(helperPath) ||
+            helperPath.StartsWith(@"\\", StringComparison.Ordinal) || !File.Exists(helperPath))
+            throw new ArgumentException("Use the trusted local helper executable's absolute path", nameof(helperPath));
+        new ObjectOwnership(runId, volumeId, "init").Validate();
+        if (!IsSupportedOrigin(domain))
+            throw new ArgumentException("Only an approved TeraBox HTTPS origin is allowed", nameof(domain));
+        if (cookies.Count > 5 || !cookies.TryGetValue(domain, out var first) || !first.ContainsKey("/api/check/login"))
+            throw new ArgumentException("No credentials were captured for the selected TeraBox API route", nameof(cookies));
+        foreach (var (origin, routes) in cookies)
+        {
+            if (!IsSupportedOrigin(origin) || routes.Any(entry => entry.Key is not ("/" or "/api/check/login" or "/api/list" or "/api/filemetas") ||
+                string.IsNullOrEmpty(entry.Value) || System.Text.Encoding.UTF8.GetByteCount(entry.Value) > 8192 || entry.Value.Any(char.IsControl)))
+                throw new ArgumentException("Invalid local credential scope or format", nameof(cookies));
+        }
+        var init = JsonSerializer.SerializeToUtf8Bytes(new { runId, volumeId, origin = domain, cookies, disposableFixture });
+        try
+        {
+            if (init.Length > MaxControl) throw new ArgumentOutOfRangeException(nameof(cookies));
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(20));
+            var psi = new ProcessStartInfo { FileName = helperPath, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            var process = Process.Start(psi) ?? throw new InvalidOperationException("Unable to start TeraBox helper");
+            var transport = new TeraBoxTransport(process);
+            try
+            {
+                await transport.SendAsync(1, init, 1, deadline.Token).ConfigureAwait(false);
+                var initReply = await transport.ReceiveAsync(1, 1, 1, deadline.Token).ConfigureAwait(false);
+                if (initReply.Length != 1) throw new TeraBoxSignInException(7);
+                if (initReply[0] != 0) throw new TeraBoxSignInException(initReply[0]);
+                return transport;
+            }
+            catch { await transport.DisposeAsync().ConfigureAwait(false); throw; }
+        }
+        finally { CryptographicOperations.ZeroMemory(init); }
+    }
+
+    public async Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
+    {
+        key.Validate(MaxChunk);
+        if (offset < 0 || length <= 0 || offset > key.Length || length > MaxChunk || length > key.Length - offset) throw new ArgumentOutOfRangeException(nameof(length));
+        var payload = BuildControl(key, offset, length);
+        var response = await RoundTripAsync(2, payload, length + 9, ct).ConfigureAwait(false);
+        if (response.Length == 1 && response[0] != 0) throw new TeraBoxReadException(response[0]);
+        if (response.Length < 9 || response[0] != 0) throw new IOException("TeraBox helper rejected range");
+        var returnedOffset = BinaryPrimitives.ReadInt64LittleEndian(response.AsSpan(1, 8));
+        if (returnedOffset != offset || response.Length - 9 != length) throw new IOException("Invalid range response");
+        return response.AsMemory(9);
+    }
+
+    public Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default) =>
+        throw new NotSupportedException("TeraBox transport is read-only; put is deliberately disabled");
+
+    public Task DeleteUnreferencedAsync(ContentObjectKey key, ObjectOwnership ownership, CancellationToken ct = default) =>
+        throw new NotSupportedException("TeraBox transport is read-only; delete is deliberately disabled");
+
+    private async Task<byte[]> RoundTripAsync(byte type, byte[] payload, int responseLimit, CancellationToken ct)
+    {
+        if (!await _admission.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false))
+            throw new TimeoutException("TeraBox helper admission deadline exceeded");
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(35));
+            var requestId = unchecked((uint)++_requestId);
+            try
+            {
+                await SendAsync(type, payload, requestId, deadline.Token).ConfigureAwait(false);
+                return await ReceiveAsync(responseLimit, type, requestId, deadline.Token).ConfigureAwait(false);
+            }
+            catch { StopHelper(); throw; }
+        }
+        finally { _admission.Release(); }
+    }
+
+    private async Task SendAsync(byte type, byte[] payload, uint requestId, CancellationToken ct)
+    {
+        if (payload.Length > MaxControl) throw new ArgumentOutOfRangeException(nameof(payload));
+        var header = new byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(header, 0x3156424C); BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(4), ProtocolVersion);
+        header[6] = type; BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), (uint)payload.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12), requestId);
+        await _output.WriteAsync(header, ct).ConfigureAwait(false); await _output.WriteAsync(payload, ct).ConfigureAwait(false); await _output.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<byte[]> ReceiveAsync(int limit, byte expectedType, uint expectedRequestId, CancellationToken ct)
+    {
+        var header = new byte[16]; await ReadExactlyAsync(_input, header, ct).ConfigureAwait(false);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(header) != 0x3156424C || BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(4)) != ProtocolVersion || header[6] != expectedType || header[7] != 0 || BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(12)) != expectedRequestId) throw new IOException("Malformed helper frame");
+        var length = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8)); if (length > limit || length > MaxChunk + MaxControl) throw new IOException("Helper frame exceeds bound");
+        var data = new byte[checked((int)length)]; await ReadExactlyAsync(_input, data, ct).ConfigureAwait(false); return data;
+    }
+
+    private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    { var read = 0; while (read < buffer.Length) { var n = await stream.ReadAsync(buffer.AsMemory(read), ct).ConfigureAwait(false); if (n == 0) throw new EndOfStreamException("TeraBox helper exited"); read += n; } }
+    private static byte[] BuildControl(ContentObjectKey key, long offset, int length) =>
+        System.Text.Encoding.UTF8.GetBytes(FormattableString.Invariant($"{key.Sha256}\n{key.Length}\n{offset}\n{length}"));
+
+    private void StopHelper()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { if (!_helper.HasExited) _helper.Kill(); }
+        catch (InvalidOperationException) { }
+        finally { _helper.Dispose(); }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _admission.WaitAsync().ConfigureAwait(false);
+        try { StopHelper(); }
+        finally { _admission.Release(); }
+    }
+}
+
+public sealed class TeraBoxReadException(byte code) : IOException(code switch
+{
+    2 => "The fixture metadata points to an unapproved download host. No download was attempted.",
+    3 => "TeraBox did not return matching metadata for the exact fixture path. No file bytes were accepted.",
+    _ => "The fixture read was refused or failed the range/length/hash checks. No file bytes were accepted."
+});
+
+public sealed class TeraBoxSignInException(byte code) : IOException(code switch
+{
+    1 => "The helper rejected the local sign-in request. Reopen the sign-in window.",
+    2 => "The helper could not reach TeraBox. Check your network or proxy requirements.",
+    3 => "TeraBox rejected the browser session. Return to your TeraBox files, then try again.",
+    4 => "TeraBox refused the helper request (HTTP 403).",
+    5 => "TeraBox is rate-limiting sign-in checks (HTTP 429). Wait before retrying.",
+    6 => "TeraBox requires an additional sign-in challenge that this helper does not support.",
+    8 => "TeraBox chose a sign-in route that has no matching approved browser session. No credentials were forwarded.",
+    9 => "TeraBox accepted login but rejected the read-only check for access to the top-level folder.",
+    _ => "The helper received an unsupported TeraBox sign-in response. No session was accepted."
+});

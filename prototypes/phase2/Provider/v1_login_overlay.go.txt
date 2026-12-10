@@ -1,0 +1,40 @@
+// Adapter over the exact pinned rclone-extra TeraBox backend. Provenance: ../Provider/dependencies.lock.json.
+package terabox
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/lib/rest"
+)
+
+// LocalDriveVerifyLogin runs V1 login and root verification with caller-bounded HTTP.
+// The helper is a single-operation process and never installs file-backed config.
+func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, cookie string, loginOrigin func() string) error {
+	if err := config.SetConfigPath(""); err != nil {
+		return err
+	}
+	options := &Options{Cookie: valuedCookie(cookie), Domain: origin, UploadThreads: 1}
+	remote := &Fs{name: "localdrivev2verify", baseURL: origin, opt: options, client: rest.NewClient(client)}
+	if err := remote.apiCheckLogin(ctx); err != nil {
+		return err
+	}
+	if verified := loginOrigin(); verified != "" {
+		remote.baseURL = verified
+		remote.client.SetRoot(verified)
+	}
+	// Listing is deliberately performed on the same Fs: it exercises the backend's
+	// token/domain retry path without exposing or retaining any top-level entries.
+	entries, err := remote.apiList(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry == nil {
+			return errors.New("root listing contained a null entry")
+		}
+	}
+	return nil
+}

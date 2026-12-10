@@ -1,0 +1,25 @@
+{
+  "module": "localdrivev2/terabox-helper",
+  "buildDependencies": "Standard library for the direct probe; the sign-in helper links the pinned upstream backend with the local V1 verifier overlay",
+  "origin": "github.com/gulp79/rclone-extra@56bf13885494819bc801302ddf881279bdac7262",
+  "originUse": "Pinned upstream login implementation for the v1backend build; exact-key reads remain a separate protocol probe",
+  "sourceHashes": {
+    "terabox.go": "295710ba3c4104d10011cc6e5e65b2dbce11bb8380903b46c86da5b876b7c465",
+    "terabox-api.go": "b52abbf02e8522b98219104da3c0cd2e949c64ba326e1d700400340c215a7841",
+    "terabox-util.go": "e07e698145d961f9004c7655de860c05e22ff5cefb631103302c000671dae5f0",
+    "go.mod": "1c9531778eb026c13390af728f882adbeb30581bd6a10905f95190aab0379906",
+    "COPYING": "8cd2e9e750b90a04b7d82dbbca3930c696ae0309d7c10464f90a44f45754cd04"
+  },
+  "archiveSha256": "ef91a12247a32a2ec27071688d7acd3e6b0e96e9419bb7bec3cc29770a424635",
+  "localImplementation": {
+    "helper": "main.go",
+    "helperSha256": "5f729e0315b53ba28a8f454ee45c672b882affd7e2d809e7de10cfc3ee08a123",
+    "transport": "../LocalDriveV2.Core/Provider/TeraBoxTransport.cs",
+    "transportSha256": "cb6435b27986dc0e3efa9c851dbe86823e020bcf69904834839b946e190bf6d5",
+    "v1Verifier": "login_v1.go",
+    "v1VerifierSha256": "dfaf82534d485ec8f4382d161a6c85fa7628ac492f0c91cc464d61d41931bde9",
+    "v1Overlay": "v1_login_overlay.go.txt",
+    "v1OverlaySha256": "fb328b49a79560591a6e44b33b38d6baab8b38f8137632b6ac5c7c16d5553187",
+    "summary": "pinned backend login with origin- and path-scoped redirects, bounded root verification, and a separate hash-verified exact-range probe; put/delete refused"
+  }
+}
