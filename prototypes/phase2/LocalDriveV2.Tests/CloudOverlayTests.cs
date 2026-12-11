@@ -59,6 +59,10 @@ internal static class CloudOverlayTests
                     }
                     reader.FlushDurable();
                     Require(reader.PendingChunkCount == 0, "automatic sync reclaims cache after writes exceed capacity");
+                    var expectedChunk = Pattern(chunk, 31);
+                    partial.CopyTo(expectedChunk, 4093);
+                    reader.ReadWithinChunk(0, 0, bytes);
+                    Require(bytes.SequenceEqual(expectedChunk), "same mounted reader keeps modified bytes after reclaiming a formerly cached chunk");
                     currentReceipt = reader.BaseReceipt;
                     Require(currentReceipt != originalReceipt, "write creates a new immutable root");
                     var finalRootBytes = await remote.ReadCheckedAsync(currentReceipt!);
@@ -93,9 +97,13 @@ internal static class CloudOverlayTests
             Require(savedCurrentRoot.SequenceEqual(readCurrentAgain), "published root remains readable after resume");
 
             await TestInterruptedPublicationAsync(remote, writableOptions, volume, committedReceipt);
+            await TestPublicationOrderingAsync(remote, writableOptions, volume, committedReceipt);
+            await TestShutdownBoundaryAsync(remote, writableOptions, volume, committedReceipt);
+            await TestFuaLocalCommitAsync(remote, writableOptions, volume, committedReceipt);
             await TestKilledDirtyWriteAsync(remote, writableOptions, volume, committedReceipt);
+            await TestReadDuringSyncAsync(remote, writableOptions, volume, committedReceipt, expected[1].Data);
             Console.WriteLine("cloud-overlay write/publish/resume/prior-root passed");
-            return 22;
+            return 25;
         }
         finally
         {
@@ -104,6 +112,171 @@ internal static class CloudOverlayTests
             if (File.Exists(cache + ".cloud-base.pending")) File.Delete(cache + ".cloud-base.pending");
             if (File.Exists(cache + ".cloud-receipt.json.new")) File.Delete(cache + ".cloud-receipt.json.new");
         }
+    }
+
+    private static async Task TestReadDuringSyncAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey receipt, byte[] expected)
+    {
+        var options = template with { DirectoryPath = template.DirectoryPath + "-overlap" };
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, receipt, writable: true, resume: false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        remote.BeforePut = ct => { entered.TrySetResult(); return release.Task.WaitAsync(ct); };
+        try
+        {
+            await using (reader)
+            {
+                Task<ContentObjectKey> sync;
+                Task<byte[]> read;
+                try
+                {
+                    reader.WriteWithinChunk(0, 0, Pattern(4096, 101));
+                    sync = Task.Run(() => reader.SyncNowAsync(CancellationToken.None));
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    read = Task.Run(() =>
+                    {
+                        var bytes = new byte[expected.Length];
+                        started.SetResult();
+                        reader.ReadWithinChunk(1, 0, bytes);
+                        return bytes;
+                    });
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                finally { release.TrySetResult(); }
+                Require((await read.WaitAsync(TimeSpan.FromSeconds(10))).SequenceEqual(expected), "concurrent cold read receives its own complete reply");
+                Require(await sync.WaitAsync(TimeSpan.FromSeconds(10)) != receipt && reader.PendingChunkCount == 0, "concurrent publication commits and reclaims the dirty chunk");
+            }
+        }
+        finally
+        {
+            remote.BeforePut = null;
+            await StopServerAsync(server, cancellation);
+        }
+    }
+
+    private static async Task TestPublicationOrderingAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
+    {
+        var options = template with { DirectoryPath = template.DirectoryPath + "-ordering", BudgetBytes = template.BudgetBytes + 4L * CloudBlockPipe.ChunkBytes };
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        remote.BeforePut = ct => { entered.TrySetResult(); return release.Task.WaitAsync(ct); };
+        try
+        {
+            await using (reader)
+            {
+                var first = Pattern(CloudBlockPipe.ChunkBytes, 151);
+                reader.WriteWithinChunk(50, 0, first);
+                var firstPublication = Task.Run(() => reader.SyncNowAsync(CancellationToken.None));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                var second = Pattern(CloudBlockPipe.ChunkBytes, 152);
+                reader.WriteWithinChunk(51, 0, second);
+                release.TrySetResult();
+                await firstPublication.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(reader.PendingChunkCount == 1, "write accepted during an overlapping snapshot remains pending");
+                reader.FlushDurable();
+                Require(reader.PendingChunkCount == 0, "write accepted during an overlapping snapshot is published by the next flush");
+            }
+        }
+        finally
+        {
+            remote.BeforePut = null;
+            await StopServerAsync(server, cancellation);
+            CleanupOverlay(options);
+        }
+
+        var sameHashOptions = template with { DirectoryPath = template.DirectoryPath + "-same-hash", BudgetBytes = template.BudgetBytes + 4L * CloudBlockPipe.ChunkBytes };
+        (reader, server, cancellation) = await OpenAsync(remote, sameHashOptions, volume, baseReceipt, writable: true, resume: false);
+        entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        remote.BeforePut = ct => { entered.TrySetResult(); return release.Task.WaitAsync(ct); };
+        try
+        {
+            await using (reader)
+            {
+                var payload = Pattern(CloudBlockPipe.ChunkBytes, 161);
+                reader.WriteWithinChunk(52, 0, payload);
+                var firstPublication = Task.Run(() => reader.SyncNowAsync(CancellationToken.None));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                reader.WriteWithinChunk(52, 0, payload);
+                release.TrySetResult();
+                await firstPublication.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(reader.PendingChunkCount == 1, "newer same-hash write remains pending after an older snapshot publishes");
+                reader.FlushDurable();
+                Require(reader.PendingChunkCount == 0, "newer same-hash write is reclaimed after its publication boundary");
+            }
+        }
+        finally
+        {
+            remote.BeforePut = null;
+            await StopServerAsync(server, cancellation);
+            CleanupOverlay(sameHashOptions);
+        }
+    }
+
+    private static async Task TestShutdownBoundaryAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
+    {
+        var options = template with { DirectoryPath = template.DirectoryPath + "-shutdown-boundary" };
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        remote.BeforePut = ct => { entered.TrySetResult(); return release.Task.WaitAsync(ct); };
+        try
+        {
+            await using (reader)
+            {
+                reader.WriteWithinChunk(53, 0, Pattern(CloudBlockPipe.ChunkBytes, 171));
+                var shutdown = Task.Run(() => reader.PublishAtShutdown());
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                try
+                {
+                    reader.WriteWithinChunk(54, 0, Pattern(CloudBlockPipe.ChunkBytes, 172));
+                    throw new InvalidOperationException("FAIL shutdown accepted a new write");
+                }
+                catch (IOException) { }
+                release.TrySetResult();
+                await shutdown.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(reader.PendingChunkCount == 0, "clean shutdown drains all accepted writes");
+            }
+        }
+        finally
+        {
+            remote.BeforePut = null;
+            await StopServerAsync(server, cancellation);
+            CleanupOverlay(options);
+        }
+    }
+
+    private static async Task TestFuaLocalCommitAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
+    {
+        var options = template with { DirectoryPath = template.DirectoryPath + "-fua" };
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, baseReceipt, writable: true, resume: false);
+        try
+        {
+            await using (reader)
+            {
+                var payload = Pattern(4096, 181);
+                reader.WriteWithinChunk(55, 4093, payload, fua: true);
+                var actual = new byte[payload.Length];
+                reader.ReadWithinChunk(55, 4093, actual);
+                Require(actual.SequenceEqual(payload), "FUA write remains locally readable before flush");
+                Require(reader.PendingChunkCount == 1, "FUA write remains locally pending until durable flush");
+                reader.FlushDurable();
+                Require(reader.PendingChunkCount == 0, "FUA write publishes through the existing durable flush path");
+            }
+        }
+        finally
+        {
+            await StopServerAsync(server, cancellation);
+            CleanupOverlay(options);
+        }
+    }
+
+    private static void CleanupOverlay(BoundedArenaOptions options)
+    {
+        if (File.Exists(options.DirectoryPath + ".cloud-base")) File.Delete(options.DirectoryPath + ".cloud-base");
+        if (File.Exists(options.DirectoryPath + ".cloud-base.pending")) File.Delete(options.DirectoryPath + ".cloud-base.pending");
+        if (Directory.Exists(options.DirectoryPath)) Directory.Delete(options.DirectoryPath, recursive: true);
     }
 
     private static async Task TestKilledDirtyWriteAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey baseReceipt)
@@ -263,6 +436,7 @@ internal static class CloudOverlayTests
     {
         private readonly ConcurrentDictionary<ContentObjectKey, byte[]> _objects = new();
         public bool FailAfterManifestCommit { get; set; }
+        public Func<CancellationToken, Task>? BeforePut { get; set; }
 
         public Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
         {
@@ -272,9 +446,10 @@ internal static class CloudOverlayTests
             return Task.FromResult<ReadOnlyMemory<byte>>(bytes.AsMemory((int)offset, length).ToArray());
         }
 
-        public Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default)
+        public async Task PutAsync(ContentObjectKey key, ReadOnlyMemory<byte> content, CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
+            if (BeforePut is { } beforePut) await beforePut(ct);
             var bytes = content.ToArray();
             if (bytes.Length != key.Length || Convert.ToHexStringLower(SHA256.HashData(bytes)) != key.Sha256)
                 throw new StoreIntegrityException("Content key mismatch");
@@ -285,7 +460,6 @@ internal static class CloudOverlayTests
                 FailAfterManifestCommit = false;
                 throw new IOException("Injected lost manifest response after remote commit");
             }
-            return Task.CompletedTask;
         }
 
         public Task DeleteUnreferencedAsync(ContentObjectKey key, ObjectOwnership ownership, CancellationToken ct = default) =>

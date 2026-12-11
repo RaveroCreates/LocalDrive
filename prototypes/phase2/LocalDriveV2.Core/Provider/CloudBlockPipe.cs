@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -53,9 +54,23 @@ public static class CloudBlockPipe
                         allowed.Add(key);
                         accepted = true;
                     }
-                    catch (TeraBoxWriteException error) { failure = error.Message; }
-                    catch (IOException) { failure = "Cloud I/O or checkpoint validation failed"; }
-                    catch (ArgumentException) { failure = "Cloud payload or metadata was rejected"; }
+                    catch (TeraBoxWriteException error)
+                    {
+                        failure = "Cloud publication was rejected";
+                        if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
+                    }
+                    catch (IOException error)
+                    {
+                        failure = "Cloud I/O or checkpoint validation failed";
+                        if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
+                    }
+                    catch (ArgumentException error)
+                    {
+                        failure = "Cloud payload or metadata was rejected";
+                        if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
+                    }
+                    if (accepted && CallbackTrace.PublicationEnabled)
+                        CallbackTrace.Publication("cloud_put_accepted", $"commit={commit} length={key.Length}");
                 }
                 var reply = accepted ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(failure);
                 var length = new byte[4];
@@ -129,6 +144,7 @@ public sealed class CloudBlockReader : IAsyncDisposable
     private Dictionary<long, ContentObjectKey> _map;
     private readonly Dictionary<long, ContentObjectKey> _resident = new();
     private readonly object _gate = new();
+    private readonly object _pipeGate = new();
     private readonly SemaphoreSlim _syncGate = new(1, 1);
     private readonly SemaphoreSlim _syncSignal = new(0, 1);
     private readonly CancellationTokenSource _syncStop = new();
@@ -142,8 +158,12 @@ public sealed class CloudBlockReader : IAsyncDisposable
     private long _baseSequence;
     private ContentObjectKey _baseReceipt;
     private readonly HashSet<long> _dirty;
+    private readonly Dictionary<long, long> _dirtyVersions = new();
+    private long _acceptedWriteSequence;
+    private long _publishedWriteSequence;
+    private bool _closing;
     private const int WritableCleanSlots = 16;
-    private readonly (long Index, byte[]? Data)[] _clean = new (long, byte[]?)[WritableCleanSlots];
+    private readonly (long Index, ContentObjectKey? Key, byte[]? Data)[] _clean = new (long, ContentObjectKey?, byte[]?)[WritableCleanSlots];
 
     private CloudBlockReader(NamedPipeClientStream pipe, ArenaChunkStore cache, (long Index, ContentObjectKey Key)[] mapping, long slots,
         BoundedArenaOptions options, Guid volume, long baseSequence, ContentObjectKey baseReceipt, bool writable)
@@ -163,6 +183,8 @@ public sealed class CloudBlockReader : IAsyncDisposable
             if (_map.TryGetValue(index, out var baseKey) && baseKey.Sha256 == hash) cache.RemoveChunk(index, hash);
             else _dirty.Add(index);
         }
+        if (CallbackTrace.PublicationEnabled)
+            CallbackTrace.Publication("cloud_open", $"writable={writable} resumed_dirty={_dirty.Count}");
         if (writable) _syncWorker = Task.Run(SyncLoopAsync);
     }
 
@@ -171,6 +193,17 @@ public sealed class CloudBlockReader : IAsyncDisposable
     public int PendingChunkCount { get { lock (_gate) return _dirty.Count; } }
     public ContentObjectKey BaseReceipt { get { lock (_gate) return _baseReceipt; } }
     public bool Writable => _writable;
+
+    public (long Occupied, long? Dirty, long? FreeDirty)? TryCallbackOccupancy()
+    {
+        if (!Monitor.TryEnter(_gate)) return null;
+        try
+        {
+            if (!_writable) return ((long)_resident.Count * CloudBlockPipe.ChunkBytes, null, null);
+            return ((long)_dirty.Count * CloudBlockPipe.ChunkBytes, _dirty.Count, _slots - _dirty.Count);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
 
     public static async Task<CloudBlockReader> OpenFreshAsync(string pipeName, uint serverProcessId, BoundedArenaOptions options, Guid volume, ContentObjectKey receipt,
         bool writable = false, bool resume = false)
@@ -286,16 +319,19 @@ public sealed class CloudBlockReader : IAsyncDisposable
         }
     }
 
-    public void WriteWithinChunk(long index, int offset, ReadOnlySpan<byte> source)
+    public void WriteWithinChunk(long index, int offset, ReadOnlySpan<byte> source, bool fua = false)
     {
         if (!_writable) throw new NotSupportedException("Read-only cloud volume");
         if (offset < 0 || source.IsEmpty || source.Length > CloudBlockPipe.ChunkBytes - offset) throw new ArgumentOutOfRangeException(nameof(offset));
         lock (_gate)
         {
-            while (!_dirty.Contains(index) && _dirty.Count >= _slots)
+            while (true)
             {
+                if (_closing) throw new IOException("Cloud volume is shutting down; write not accepted");
+                if (_dirty.Contains(index) || _dirty.Count < _slots) break;
                 if (_syncError is { } error) throw new IOException("Cloud sync failed; dirty data remains in the local arena", error);
                 SignalSync();
+                using var wait = CallbackTrace.Measure(CallbackTrace.Phase.SyncWait);
                 if (!Monitor.Wait(_gate, TimeSpan.FromSeconds(90)))
                     throw new TimeoutException("Waiting for cloud cache space exceeded 90 seconds; dirty data remains local");
             }
@@ -307,6 +343,10 @@ public sealed class CloudBlockReader : IAsyncDisposable
                 _cache.WriteChunk(index, chunk);
                 _dirty.Add(index);
             }
+            long accepted = checked(++_acceptedWriteSequence);
+            _dirtyVersions[index] = accepted;
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication("device_write_accepted", $"index={index} offset={offset} bytes={source.Length} fua={fua} accepted={accepted} dirty_slots={_dirty.Count}/{_slots}");
             SignalSync();
         }
     }
@@ -315,32 +355,69 @@ public sealed class CloudBlockReader : IAsyncDisposable
     public void FlushDurable()
     {
         if (!_writable) return;
-        lock (_gate) _cache.FlushDurable();
-        SyncNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+        PublishThrough(closeWrites: false);
     }
 
-    public ContentObjectKey Publish() => SyncNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+    public ContentObjectKey Publish() => PublishThrough(closeWrites: false);
 
-    public async Task<ContentObjectKey> SyncNowAsync(CancellationToken ct)
+    // Called after the device dispatcher has stopped; don't cancel in-flight publication.
+    public ContentObjectKey PublishAtShutdown() => PublishThrough(closeWrites: true);
+
+    private ContentObjectKey PublishThrough(bool closeWrites)
+    {
+        long target;
+        lock (_gate)
+        {
+            if (closeWrites)
+            {
+                _closing = true;
+                Monitor.PulseAll(_gate);
+            }
+            target = _acceptedWriteSequence;
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication(closeWrites ? "shutdown_target" : "flush_target", $"accepted_through={target}");
+            _cache.FlushDurable();
+        }
+        using var wait = CallbackTrace.Measure(CallbackTrace.Phase.SyncWait);
+        SyncNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+        lock (_gate)
+        {
+            if (_publishedWriteSequence < target || (closeWrites && _dirty.Count != 0))
+                throw new IOException("Cloud publication did not cover its durability boundary; pending data remains local");
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication(closeWrites ? "shutdown_receipt" : "flush_receipt",
+                    $"target={target} published_through={_publishedWriteSequence} receipt={_baseReceipt.Sha256}/{_baseReceipt.Length}");
+            return _baseReceipt;
+        }
+    }
+
+    public Task<ContentObjectKey> SyncNowAsync(CancellationToken ct) => SyncNowAsync(ct, background: false);
+
+    private async Task<ContentObjectKey> SyncNowAsync(CancellationToken ct, bool background)
     {
         if (!_writable) throw new NotSupportedException("Read-only cloud volume");
         await _syncGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            (long Index, string Hash, byte[] Data)[] snapshot;
+            (long Index, string Hash, byte[] Data, long Version)[] snapshot;
             Dictionary<long, string> merged;
             long sequence;
+            long acceptedThrough;
             lock (_gate)
             {
+                if (background && _closing) return _baseReceipt;
                 _cache.FlushDurable();
                 sequence = checked(_baseSequence + _cache.Sequence);
+                acceptedThrough = _acceptedWriteSequence;
                 merged = _map.ToDictionary(entry => entry.Key, entry => entry.Value.Sha256);
                 snapshot = _dirty.Order().Select(index =>
                 {
                     var current = _cache.GetMappedChunks().Single(chunk => chunk.Index == index);
                     merged[index] = current.Hash;
-                    return (index, current.Hash, _cache.ReadChunk(index));
+                    return (index, current.Hash, _cache.ReadChunk(index), _dirtyVersions.GetValueOrDefault(index));
                 }).ToArray();
+                if (CallbackTrace.PublicationEnabled)
+                    CallbackTrace.Publication("snapshot", $"source={(background ? "background" : "foreground")} sequence={sequence} accepted_through={acceptedThrough} versions={string.Join(',', snapshot.Select(item => $"{item.Index}:{item.Version}"))}");
                 if (snapshot.Length == 0) return _baseReceipt;
             }
 
@@ -348,29 +425,49 @@ public sealed class CloudBlockReader : IAsyncDisposable
             foreach (var item in snapshot)
             {
                 ct.ThrowIfCancellationRequested();
-                if (alreadyRemote.Add(item.Hash)) Put(new ContentObjectKey(item.Hash, CloudBlockPipe.ChunkBytes), item.Data, false, ct);
+                bool uploaded = alreadyRemote.Add(item.Hash);
+                if (uploaded) Put(new ContentObjectKey(item.Hash, CloudBlockPipe.ChunkBytes), item.Data, false, ct);
+                if (CallbackTrace.PublicationEnabled)
+                    CallbackTrace.Publication("chunk_upload", $"sequence={sequence} index={item.Index} version={item.Version} hash={item.Hash} disposition={(uploaded ? "ack" : "dedup")}");
             }
             var root = ArenaCloudCheckpoint.BuildManifest(_options, _volume, sequence,
                 merged.OrderBy(entry => entry.Key).Select(entry => (entry.Key, entry.Value)).ToArray());
             var receipt = new ContentObjectKey(Convert.ToHexStringLower(SHA256.HashData(root)), root.Length);
             Put(receipt, root, true, ct);
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication("manifest_published", $"sequence={sequence} accepted_through={acceptedThrough} receipt={receipt.Sha256}/{receipt.Length}");
             PersistBinding(_options, _volume, receipt);
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication("durable_receipt_ack", $"sequence={sequence} accepted_through={acceptedThrough} receipt={receipt.Sha256}/{receipt.Length}");
 
             lock (_gate)
             {
                 _map = merged.ToDictionary(entry => entry.Key, entry => new ContentObjectKey(entry.Value, CloudBlockPipe.ChunkBytes));
                 _baseSequence = sequence;
                 _baseReceipt = receipt;
+                _publishedWriteSequence = acceptedThrough;
                 foreach (var item in snapshot)
                 {
-                    var current = _cache.GetMappedChunks().SingleOrDefault(chunk => chunk.Index == item.Index);
-                    if (current.Index == item.Index && current.Hash == item.Hash && _cache.RemoveChunk(item.Index, item.Hash))
+                    long currentVersion = _dirtyVersions.GetValueOrDefault(item.Index);
+                    bool removed = currentVersion == item.Version && _cache.RemoveChunk(item.Index, item.Hash);
+                    if (removed)
+                    {
                         _dirty.Remove(item.Index);
+                        _dirtyVersions.Remove(item.Index);
+                    }
+                    if (CallbackTrace.PublicationEnabled)
+                        CallbackTrace.Publication("reclaim", $"index={item.Index} version={item.Version} current_version={currentVersion} removed={removed}");
                 }
                 _syncError = null;
                 Monitor.PulseAll(_gate);
             }
             return receipt;
+        }
+        catch (Exception error)
+        {
+            if (CallbackTrace.PublicationEnabled)
+                CallbackTrace.Publication("publication_failed", $"error={error.GetType().Name} hresult=0x{error.HResult:X8} cancellation_requested={ct.IsCancellationRequested}");
+            throw;
         }
         finally { _syncGate.Release(); }
     }
@@ -391,8 +488,8 @@ public sealed class CloudBlockReader : IAsyncDisposable
                 await _syncSignal.WaitAsync(ct).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false);
                 while (_syncSignal.Wait(0)) { }
-                try { await SyncNowAsync(ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                try { await SyncNowAsync(ct, background: true).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception error)
                 {
                     lock (_gate)
@@ -405,41 +502,53 @@ public sealed class CloudBlockReader : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("background_cancel_observed");
+        }
     }
 
     private byte[] GetCleanChunk(long index, ContentObjectKey key)
     {
         int slot = (int)(index % WritableCleanSlots);
         var current = _clean[slot];
-        if (current.Index == index && current.Data is not null) return current.Data;
+        if (current.Index == index && current.Key == key && current.Data is not null) return current.Data;
         var bytes = Fetch(key);
-        _clean[slot] = (index, bytes);
+        _clean[slot] = (index, key, bytes);
         return bytes;
     }
 
     private byte[] Fetch(ContentObjectKey key)
     {
-        if (_pipeFaulted) throw new IOException("Cloud data pipe is unavailable");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(74));
-        try { return CloudBlockPipe.FetchAsync(_pipe, key, deadline.Token).GetAwaiter().GetResult(); }
-        catch (Exception error) when (error is EndOfStreamException or OperationCanceledException or StoreIntegrityException)
+        // Framed requests and their replies share one duplex stream with the sync worker.
+        using var transport = CallbackTrace.Measure(CallbackTrace.Phase.Transport);
+        lock (_pipeGate)
         {
-            _pipeFaulted = true;
-            throw;
+            if (_pipeFaulted) throw new IOException("Cloud data pipe is unavailable");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(74));
+            try { return CloudBlockPipe.FetchAsync(_pipe, key, deadline.Token).GetAwaiter().GetResult(); }
+            catch (Exception error) when (error is EndOfStreamException or OperationCanceledException or StoreIntegrityException)
+            {
+                _pipeFaulted = true;
+                throw;
+            }
         }
     }
 
     private void Put(ContentObjectKey key, byte[] bytes, bool commit, CancellationToken ct)
     {
-        if (_pipeFaulted) throw new IOException("Cloud data pipe is unavailable");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(45));
-        try { CloudBlockPipe.PutAsync(_pipe, key, bytes, commit, deadline.Token).GetAwaiter().GetResult(); }
-        catch (Exception error) when (error is EndOfStreamException or OperationCanceledException)
+        using var transport = CallbackTrace.Measure(CallbackTrace.Phase.Transport);
+        lock (_pipeGate)
         {
-            _pipeFaulted = true;
-            throw;
+            if (_pipeFaulted) throw new IOException("Cloud data pipe is unavailable");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(45));
+            try { CloudBlockPipe.PutAsync(_pipe, key, bytes, commit, deadline.Token).GetAwaiter().GetResult(); }
+            catch (Exception error) when (error is EndOfStreamException or OperationCanceledException)
+            {
+                _pipeFaulted = true;
+                throw;
+            }
         }
     }
 
@@ -447,11 +556,19 @@ public sealed class CloudBlockReader : IAsyncDisposable
     {
         if (_writable)
         {
+            if (CallbackTrace.PublicationEnabled)
+            {
+                lock (_gate) CallbackTrace.Publication("shutdown_dirty", $"accepted_through={_acceptedWriteSequence} versions={string.Join(',', _dirty.Order().Select(index => $"{index}:{_dirtyVersions.GetValueOrDefault(index)}"))}");
+            }
+            long requested = Stopwatch.GetTimestamp();
+            if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("background_cancel_requested");
             _syncStop.Cancel();
             if (_syncWorker is not null)
             {
                 try { await _syncWorker.ConfigureAwait(false); }
                 catch (OperationCanceledException) { }
+                if (CallbackTrace.PublicationEnabled)
+                    CallbackTrace.Publication("background_joined", $"wait_ticks={Stopwatch.GetTimestamp() - requested}");
             }
         }
         await _pipe.DisposeAsync().ConfigureAwait(false);

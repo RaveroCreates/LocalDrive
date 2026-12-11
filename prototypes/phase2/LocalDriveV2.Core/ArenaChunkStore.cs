@@ -39,6 +39,13 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         }
     }
 
+    public (long Occupied, long? Dirty, long? FreeDirty)? TryCallbackOccupancy()
+    {
+        if (!Monitor.TryEnter(_gate)) return null;
+        try { return ((long)_slots.Count * _arena.Layout.ChunkBytes, null, null); }
+        finally { Monitor.Exit(_gate); }
+    }
+
     private ArenaChunkStore(BoundedArena arena) => _arena = arena;
 
     internal Action? OnWalBodyFlushed { get; set; }
@@ -80,7 +87,8 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             ValidateIndex(index);
             var data = new byte[_arena.Layout.ChunkBytes];
             if (!_map.TryGetValue(index, out var entry)) return data;
-            _arena.ReadReserved(SlotOffset(entry.Slot), data);
+            using (CallbackTrace.Measure(CallbackTrace.Phase.Local))
+                _arena.ReadReserved(SlotOffset(entry.Slot), data);
             if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(data), entry.Hash))
                 throw new StoreIntegrityException("Referenced arena slot failed its checksum");
             return data;
@@ -116,15 +124,14 @@ public sealed class ArenaChunkStore : IAsyncDisposable
                 if (_walNext > BoundedArena.WalEpochBytes - RecordStride) PublishCheckpoint();
                 var offset = WalOffset(_generation) + _walNext;
                 var dataStart = Stopwatch.GetTimestamp();
-                _arena.WriteReserved(SlotOffset(slot), owned);
-                _arena.Flush();
+                using (CallbackTrace.Measure(CallbackTrace.Phase.Local))
+                {
+                    _arena.WriteReserved(SlotOffset(slot), owned);
+                    _arena.Flush();
+                }
                 _dataTicks += Stopwatch.GetTimestamp() - dataStart;
                 var journalStart = Stopwatch.GetTimestamp();
-                _arena.WriteReserved(offset, record[..^8]);
-                _arena.Flush();
-                OnWalBodyFlushed?.Invoke();
-                _arena.WriteReserved(offset + RecordBytes - 8, record[^8..]);
-                _arena.Flush();
+                WriteWalRecord(offset, record);
                 _journalTicks += Stopwatch.GetTimestamp() - journalStart;
                 _writes++;
                 ApplyEntry(index, slot, hash);
@@ -157,11 +164,7 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             {
                 if (_walNext > BoundedArena.WalEpochBytes - RecordStride) PublishCheckpoint();
                 var offset = WalOffset(_generation) + _walNext;
-                _arena.WriteReserved(offset, record[..^8]);
-                _arena.Flush();
-                OnWalBodyFlushed?.Invoke();
-                _arena.WriteReserved(offset + RecordBytes - 8, record[^8..]);
-                _arena.Flush();
+                WriteWalRecord(offset, record);
                 _slots.Remove(current.Slot);
                 _map.Remove(index);
                 _walNext += RecordStride;
@@ -170,6 +173,16 @@ public sealed class ArenaChunkStore : IAsyncDisposable
             }
             catch { _faulted = true; throw; }
         }
+    }
+
+    private void WriteWalRecord(long offset, ReadOnlySpan<byte> record)
+    {
+        using var journal = CallbackTrace.Measure(CallbackTrace.Phase.Journal);
+        _arena.WriteReserved(offset, record[..^8]);
+        _arena.Flush();
+        OnWalBodyFlushed?.Invoke();
+        _arena.WriteReserved(offset + RecordBytes - 8, record[^8..]);
+        _arena.Flush();
     }
 
     public void ReadWithinChunk(long index, int offset, Span<byte> destination)
@@ -197,6 +210,7 @@ public sealed class ArenaChunkStore : IAsyncDisposable
         {
             EnsureUsable();
             var start = Stopwatch.GetTimestamp();
+            using var local = CallbackTrace.Measure(CallbackTrace.Phase.Local);
             try { _arena.Flush(); }
             catch { _faulted = true; throw; }
             finally { _flushTicks += Stopwatch.GetTimestamp() - start; }
@@ -221,6 +235,7 @@ public sealed class ArenaChunkStore : IAsyncDisposable
 
     private void PublishCheckpoint()
     {
+        using var journal = CallbackTrace.Measure(CallbackTrace.Phase.Journal);
         var start = Stopwatch.GetTimestamp();
         var generation = checked(_generation + 1);
         var checkpoint = new byte[12 + _map.Count * EntryBytes];
