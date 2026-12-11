@@ -114,8 +114,8 @@ internal sealed class ArenaDisk(ArenaChunkStore? store, CloudBlockReader? cloud,
             if (cloud is not null)
             {
                 if (!cloud.Writable) { status.SetSense(0x07, 0x27); return; }
+                // The local payload and WAL commit satisfy FUA; explicit Flush publishes remotely.
                 cloud.WriteWithinChunk(index, offset, buffer.AsSpan(0, (int)BlockBytes));
-                if (flush) cloud.FlushDurable();
                 return;
             }
             // The engine flushes payload and the WAL commit marker before returning.
