@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Security.Cryptography;
 using LocalDriveV2.Core;
 using LocalDriveV2.Core.Provider;
@@ -96,6 +97,9 @@ internal static class CloudOverlayTests
             var readCurrentAgain = await remote.ReadCheckedAsync(committedReceipt);
             Require(savedCurrentRoot.SequenceEqual(readCurrentAgain), "published root remains readable after resume");
 
+            await TestReadFailuresAsync(remote, writableOptions, volume, committedReceipt);
+            await TestFullCacheRetryAsync(remote, writableOptions, volume, committedReceipt, permanent: false);
+            await TestFullCacheRetryAsync(remote, writableOptions, volume, committedReceipt, permanent: true);
             await TestInterruptedPublicationAsync(remote, writableOptions, volume, committedReceipt);
             await TestPublicationOrderingAsync(remote, writableOptions, volume, committedReceipt);
             await TestShutdownBoundaryAsync(remote, writableOptions, volume, committedReceipt);
@@ -111,6 +115,120 @@ internal static class CloudOverlayTests
             if (File.Exists(cache + ".cloud-base")) File.Delete(cache + ".cloud-base");
             if (File.Exists(cache + ".cloud-base.pending")) File.Delete(cache + ".cloud-base.pending");
             if (File.Exists(cache + ".cloud-receipt.json.new")) File.Delete(cache + ".cloud-receipt.json.new");
+        }
+    }
+
+    private static async Task TestReadFailuresAsync(MemoryTransport remote, BoundedArenaOptions options, Guid volume, ContentObjectKey receipt)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var root = await remote.ReadCheckedAsync(receipt);
+        var key = ArenaCloudCheckpoint.ParseVerifiedMapping(root, options, volume, receipt)[0].Key;
+        string name = Guid.NewGuid().ToString("N");
+        var server = CloudBlockPipe.ServeAsync(name, options, volume, receipt, remote, (_, _) => { }, token);
+        try
+        {
+            await using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await pipe.ConnectAsync(token);
+            async Task Reject(ContentObjectKey requested, CloudReadFailure reason)
+            {
+                try
+                {
+                    await CloudBlockPipe.FetchAsync(pipe, requested, token);
+                    throw new InvalidOperationException($"Expected a {reason} read failure");
+                }
+                catch (CloudReadException ex)
+                {
+                    Require(ex.Reason == reason && !ex.ToString().Contains("secret sentinel", StringComparison.Ordinal),
+                        $"expected a sanitized {reason} reply, got {ex.Reason}");
+                }
+            }
+            await Reject(new ContentObjectKey(new string('a', 64), key.Length), CloudReadFailure.Rejected);
+            remote.ReadOverride = () => throw new UnauthorizedAccessException("secret sentinel");
+            await Reject(key, CloudReadFailure.Authentication);
+            remote.ReadOverride = () => throw new IOException("secret sentinel");
+            await Reject(key, CloudReadFailure.Provider);
+            remote.ReadOverride = () => throw new TimeoutException();
+            await Reject(key, CloudReadFailure.Timeout);
+            remote.ReadOverride = () => new byte[1];
+            await Reject(key, CloudReadFailure.Length);
+            remote.ReadOverride = () => new byte[(int)key.Length];
+            await Reject(key, CloudReadFailure.Hash);
+            remote.ReadOverride = null;
+            var expected = await remote.ReadCheckedAsync(key);
+            Require((await CloudBlockPipe.FetchAsync(pipe, key, token)).AsSpan().SequenceEqual(expected),
+                "negative replies leave the pipe aligned for verified bytes");
+        }
+        finally
+        {
+            remote.ReadOverride = null;
+            deadline.Cancel();
+            try { await server; } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }
+    }
+
+    // The template has exactly one dirty slot. Hold the first PUT until the next writer is waiting.
+    private static async Task TestFullCacheRetryAsync(MemoryTransport remote, BoundedArenaOptions template, Guid volume, ContentObjectKey receipt, bool permanent)
+    {
+        var options = template with { DirectoryPath = template.DirectoryPath + $"-pressure-{permanent}" };
+        var (reader, server, cancellation) = await OpenAsync(remote, options, volume, receipt, writable: true, resume: false);
+        using var reject = new SemaphoreSlim(0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
+        remote.BeforePut = async ct =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                entered.TrySetResult();
+                await reject.WaitAsync(ct);
+            }
+            else if (!permanent) return;
+            throw new IOException("Injected transient provider failure");
+        };
+        try
+        {
+            await using (reader)
+            {
+                reader.WriteWithinChunk(20, 0, Pattern(4096, 21));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var waitingThread = new Thread(() =>
+                {
+                    try { reader.WriteWithinChunk(21, 0, Pattern(4096, 22)); completed.SetResult(); }
+                    catch (Exception error) { completed.SetException(error); }
+                }) { IsBackground = true };
+                waitingThread.Start();
+                var writer = completed.Task;
+                Require(SpinWait.SpinUntil(() => (waitingThread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(5)), "second writer is blocked before the provider replies");
+                Require(reader.PendingChunkCount == 1 && !writer.IsCompleted, "writer waits without holding the cache gate");
+                reject.Release();
+                if (permanent)
+                {
+                    try
+                    {
+                        await writer.WaitAsync(TimeSpan.FromSeconds(10));
+                        throw new InvalidOperationException("Expected an explicit provider failure");
+                    }
+                    catch (IOException error)
+                    {
+                        Require(error.InnerException is CloudPutRejectedException,
+                            "retry exhaustion reports the framed provider failure");
+                    }
+                    Require(attempts == 2 && reader.PendingChunkCount == 1 && reader.BaseReceipt == receipt,
+                        "failed retry retains the dirty chunk and previous receipt");
+                    return;
+                }
+                await writer.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(reader.BaseReceipt != receipt, "blocked writer resumes after a verified publication");
+                reader.FlushDurable();
+                Require(reader.PendingChunkCount == 0, "publication reclaims all dirty slots");
+            }
+        }
+        finally
+        {
+            remote.BeforePut = null;
+            await StopServerAsync(server, cancellation);
         }
     }
 
@@ -437,10 +555,12 @@ internal static class CloudOverlayTests
         private readonly ConcurrentDictionary<ContentObjectKey, byte[]> _objects = new();
         public bool FailAfterManifestCommit { get; set; }
         public Func<CancellationToken, Task>? BeforePut { get; set; }
+        public Func<ReadOnlyMemory<byte>>? ReadOverride { get; set; }
 
         public Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
+            if (ReadOverride is { } read) return Task.FromResult(read());
             if (!_objects.TryGetValue(key, out var bytes) || offset < 0 || length < 0 || offset > bytes.Length || length > bytes.Length - offset)
                 throw new IOException("Object or range unavailable");
             return Task.FromResult<ReadOnlyMemory<byte>>(bytes.AsMemory((int)offset, length).ToArray());

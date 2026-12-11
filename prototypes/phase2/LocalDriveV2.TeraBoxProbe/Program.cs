@@ -441,9 +441,10 @@ internal sealed class SignInWindow : Window
         {
             var routes = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (string path in binaryIo
-                ? new[] { "/api/check/login", "/api/list", "/", "/api/filemetas", "/api/create", "/api/precreate", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2", "/api/home/info", "/api/download" }
+                ? new[] { "/api/check/login", "/api/list", "/", "/main", "/api/filemetas", "/api/create", "/api/precreate", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2", "/api/home/info", "/api/download" }
                 : new[] { "/api/check/login", "/api/list", "/", "/api/filemetas" })
             {
+                if (path == "/main" && origin != "https://dm.1024terabox.com") continue;
                 var cookies = await web.CookieManager.GetCookiesAsync(origin + path);
                 var valid = cookies.Where(c => (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) &&
                     !string.IsNullOrWhiteSpace(c.Value)).DistinctBy(c => c.Name).ToArray();
@@ -463,11 +464,22 @@ internal sealed class SignInWindow : Window
                 headers.Add(origin, new(StringComparer.Ordinal) { [route] = string.Join("; ", valid.Select(c => c.Name + "=" + c.Value)) });
             foreach (var downloadOrigin in new[] { TeraBoxTransport.DownloadOrigin, TeraBoxTransport.RegionalDownloadOrigin, TeraBoxTransport.RegionalDeliveryOrigin })
             {
+                var routes = new Dictionary<string, string>(StringComparer.Ordinal);
                 var download = (await web.CookieManager.GetCookiesAsync(downloadOrigin + "/"))
                     .Where(c => c.Path == "/" && (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) &&
                         !string.IsNullOrWhiteSpace(c.Value)).DistinctBy(c => c.Name).ToArray();
                 if (download.Length > 0)
-                    headers.Add(downloadOrigin, new(StringComparer.Ordinal) { ["/"] = string.Join("; ", download.Select(c => c.Name + "=" + c.Value)) });
+                    routes["/"] = string.Join("; ", download.Select(c => c.Name + "=" + c.Value));
+                if (selected == "https://dm.1024terabox.com" && downloadOrigin == TeraBoxTransport.RegionalDownloadOrigin)
+                {
+                    string locator = TeraBoxTransport.UploadLocatorRoute;
+                    var scoped = (await web.CookieManager.GetCookiesAsync(downloadOrigin + locator + "?method=locateupload"))
+                        .Where(c => (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow) && !string.IsNullOrWhiteSpace(c.Value))
+                        .DistinctBy(c => c.Name).ToArray();
+                    if (scoped.Any(c => c.Name == "ndus"))
+                        routes[locator] = string.Join("; ", scoped.Select(c => c.Name + "=" + c.Value));
+                }
+                if (routes.Count != 0) headers.Add(downloadOrigin, routes);
             }
         }
         return selected is null ? null : (selected, headers);

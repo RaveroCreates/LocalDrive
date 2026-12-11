@@ -22,8 +22,11 @@ const maxControl = 64 * 1024
 const maxUpload = 256 * 1024
 const approvedUploadOrigin = "https://kul-cdata.1024terabox.com"
 const approvedDownloadOrigin = "https://dm-d.terabox.com"
-const approvedRegionalDownloadOrigin = "https://dm-d.1024terabox.com"
+const approvedRegionalDownloadHost = "dm-d.1024terabox.com"
+const approvedRegionalDownloadOrigin = "https://" + approvedRegionalDownloadHost
 const approvedRegionalDeliveryOrigin = "https://kul-ddata.1024terabox.com"
+const regionalWebOrigin = "https://dm.1024terabox.com"
+const uploadLocatorRoute = "/rest/2.0/pcs/file"
 
 func approvedDownload(origin string) bool {
 	return origin == approvedDownloadOrigin || origin == approvedRegionalDownloadOrigin || origin == approvedRegionalDeliveryOrigin
@@ -38,7 +41,7 @@ var errUnapprovedDownload = errors.New("unapproved download destination")
 
 type unapprovedDownloadError struct{ host string }
 
-func (e *unapprovedDownloadError) Error() string { return errUnapprovedDownload.Error() }
+func (e *unapprovedDownloadError) Error() string        { return errUnapprovedDownload.Error() }
 func (e *unapprovedDownloadError) Is(target error) bool { return target == errUnapprovedDownload }
 
 const providerUserAgent = "terabox;1.42.2.150;PC;PC-Windows;10.0.22631;WindowsTeraBox"
@@ -161,10 +164,15 @@ func (h *helper) initialize(p []byte) []byte {
 			return []byte{byte(loginInvalid)}
 		}
 		for path, cookie := range routes {
-			if (origin == approvedUploadOrigin && path != "/rest/2.0/pcs/superfile2") || (approvedDownload(origin) && path != "/") {
+			regionalLocator := init.Origin == regionalWebOrigin && origin == approvedRegionalDownloadOrigin && path == uploadLocatorRoute
+			if (origin == approvedUploadOrigin && path != "/rest/2.0/pcs/superfile2") || (approvedDownload(origin) && path != "/" && !regionalLocator) {
 				return []byte{byte(loginInvalid)}
 			}
 			switch path {
+			case "/main":
+				if origin != "https://dm.1024terabox.com" {
+					return []byte{byte(loginInvalid)}
+				}
 			case "/", "/api/check/login", "/api/list", "/api/filemetas", "/api/create", "/api/precreate", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2", "/api/home/info", "/api/download":
 			default:
 				return []byte{byte(loginInvalid)}
@@ -208,7 +216,7 @@ func (h *helper) put(p []byte, verifyOnly bool) []byte {
 	path := "/LocalDriveV2Research/" + h.run + "/" + h.volume + "/" + string(p[:64]) + "-" + strconv.Itoa(len(p)-64)
 	h.transferHost, h.transferTrace = "", ""
 	code := h.putVerified(path, p[64:], verifyOnly)
-	if (code == 21 || code >= 29) && h.transferTrace != "" {
+	if (code == 13 || code == 21 || code >= 29) && h.transferTrace != "" {
 		return append([]byte{code}, h.transferTrace...)
 	}
 	if (code == 14 || code == 22) && validHost(h.transferHost) {
@@ -295,8 +303,11 @@ func (h *helper) read(p []byte) []byte {
 		if result != 0 {
 			return append([]byte{result}, "key "+sha+"; "+h.transferTrace...)
 		}
-		if len(body) != int(total) || sha256.Sum256(body) != sha256Key(sha) {
-			return []byte{21}
+		if len(body) != int(total) {
+			return []byte{35}
+		}
+		if sha256.Sum256(body) != sha256Key(sha) {
+			return []byte{36}
 		}
 		return encodeRead(body, off, want)
 	}
@@ -308,8 +319,23 @@ func (h *helper) read(p []byte) []byte {
 		}
 		return []byte{2}
 	}
-	if err != nil || size != total {
+	if err != nil {
+		switch err {
+		case loginRejected:
+			return []byte{37}
+		case loginNetwork:
+			return []byte{25}
+		case loginThrottled:
+			return []byte{28}
+		case loginForbidden:
+			return []byte{27}
+		case loginProtocol, loginRedirect:
+			return []byte{20}
+		}
 		return []byte{3}
+	}
+	if size != total {
+		return []byte{35}
 	}
 	req, err := http.NewRequest(http.MethodGet, link, nil)
 	if err != nil {
@@ -319,24 +345,46 @@ func (h *helper) read(p []byte) []byte {
 	req.Header.Set("Range", "bytes=0-"+strconv.FormatInt(total-1, 10))
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return []byte{1}
+		return []byte{readNetworkFailure(err)}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return []byte{37}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return []byte{38}
+	}
 	encoding := resp.Header.Get("Content-Encoding")
-	if resp.StatusCode != http.StatusPartialContent || (encoding != "" && encoding != "identity") ||
-		resp.Header.Get("Content-Range") != fmt.Sprintf("bytes 0-%d/%d", total-1, total) ||
+	if resp.StatusCode != http.StatusPartialContent || (encoding != "" && encoding != "identity") {
+		return []byte{20}
+	}
+	if resp.Header.Get("Content-Range") != fmt.Sprintf("bytes 0-%d/%d", total-1, total) ||
 		(resp.ContentLength != -1 && resp.ContentLength != total) {
-		return []byte{1}
+		return []byte{35}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, total+1))
-	if err != nil || int64(len(body)) != total {
-		return []byte{1}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return []byte{35}
+	}
+	if err != nil {
+		return []byte{readNetworkFailure(err)}
+	}
+	if int64(len(body)) != total {
+		return []byte{35}
 	}
 	digest := sha256.Sum256(body)
 	if !bytesEqual(digest[:], sha) {
-		return []byte{1}
+		return []byte{36}
 	}
 	return encodeRead(body, off, want)
+}
+
+func readNetworkFailure(err error) byte {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return 34
+	}
+	return 25
 }
 
 func sha256Key(sha string) (digest [32]byte) { _, _ = hex.Decode(digest[:], []byte(sha)); return }
@@ -364,9 +412,21 @@ func (h *helper) lookup(objectPath string) (string, int64, error) {
 	args := url.Values{"target": {string(target)}, "dlink": {"1"}}
 	cookie := h.cookies[h.origin]["/api/filemetas"]
 	if cookie == "" {
-		return "", 0, errors.New("no browser cookie was scoped to object metadata")
+		return "", 0, loginRejected
 	}
-	if err := h.apiGet("/api/filemetas", cookie, args, &result); err != nil || result.Errno == nil || *result.Errno != 0 || len(result.Info) != 1 {
+	if err := h.apiGet("/api/filemetas", cookie, args, &result); err != nil {
+		return "", 0, err
+	}
+	if result.Errno == nil {
+		return "", 0, loginProtocol
+	}
+	if *result.Errno == -6 {
+		return "", 0, loginRejected
+	}
+	if *result.Errno != 0 {
+		return "", 0, loginProtocol
+	}
+	if len(result.Info) != 1 {
 		return "", 0, errors.New("object metadata unavailable")
 	}
 	item := result.Info[0]

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5" // Required by the provider's multipart protocol; local integrity uses SHA-256.
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -71,8 +72,23 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 		if !api.ErrIsNum(err, -9) {
 			return 12
 		}
-		if err = f.apiFileLocateUpload(ctx); err != nil {
-			return 13
+		for attempt := 0; ; attempt++ {
+			err = f.apiFileLocateUpload(ctx)
+			if err == nil {
+				break
+			}
+			if providerErr, ok := err.(api.ErrorInterface); ok {
+				note(fmt.Sprintf("locateupload API errno %d", providerErr.ErrorNumber()))
+			}
+			// No object has been submitted. Retry this exact scoped GET once, not the upload.
+			if attempt != 0 || !api.ErrIsNum(err, 400141) {
+				return 13
+			}
+			select {
+			case <-ctx.Done():
+				return 13
+			case <-time.After(time.Second):
+			}
 		}
 		if !approveUploadHost(f.uploadHost) {
 			return 14
@@ -100,6 +116,9 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 	}
 	data, status := localDriveGet(ctx, f, target, len(payload), allowDownload, downloadDenied, note)
 	if status != 0 {
+		if status == 35 {
+			return 21 // Preserve the PUT readback failure code.
+		}
 		return status
 	}
 	if sha256.Sum256(data) != sha256.Sum256(payload) {
@@ -119,8 +138,20 @@ func LocalDriveGet(ctx context.Context, client *http.Client, origin, cookie, tar
 
 func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {
 	item, err := f.apiItemInfo(ctx, target, true)
-	if err != nil || item.Path != target || item.Isdir != 0 || item.Size != int64(size) {
+	if err != nil {
+		if providerErr, ok := err.(api.ErrorInterface); ok {
+			note(fmt.Sprintf("metadata API errno %d", providerErr.ErrorNumber()))
+			if providerErr.ErrorNumber() == -6 {
+				return nil, 37
+			}
+		}
+		return nil, 20
+	}
+	if item.Path != target || item.Isdir != 0 {
 		return nil, 19
+	}
+	if item.Size != int64(size) {
+		return nil, 35
 	}
 	note(fmt.Sprintf("exact path and size matched object %d size %d", item.ID, item.Size))
 	link := item.DownloadLink
@@ -129,46 +160,84 @@ func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDow
 	}
 	object := &Object{fs: f, remote: target, id: item.ID, size: item.Size, downloadLink: link}
 	body, err := object.Open(ctx)
-	if err != nil && downloadDenied() {
-		// Ask the pinned V1 signed-download API for this exact fs_id, not a replay of the refused URL.
-		alternative, signErr := f.apiDownloadLink(ctx, item.ID)
-		if signErr != nil {
-			if providerErr, ok := signErr.(api.ErrorInterface); ok {
-				note(fmt.Sprintf("signed-link API errno %d", providerErr.ErrorNumber()))
+	signed := err != nil && downloadDenied()
+	for attempt := 0; ; attempt++ {
+		if signed {
+			// Resolve the exact fs_id without replaying a refused delivery URL.
+			alternative, signErr := f.apiDownloadLink(ctx, item.ID)
+			if signErr != nil {
+				if providerErr, ok := signErr.(api.ErrorInterface); ok {
+					note(fmt.Sprintf("signed-link API errno %d", providerErr.ErrorNumber()))
+					if providerErr.ErrorNumber() == -6 {
+						return nil, 37
+					}
+				}
+				return nil, 32
 			}
-			return nil, 32
+			if len(alternative.DownloadLink) != 1 {
+				note(fmt.Sprintf("signed-link count %d", len(alternative.DownloadLink)))
+				return nil, 19
+			}
+			if alternative.DownloadLink[0].ID != fmt.Sprint(item.ID) {
+				note("signed-link object ID mismatch")
+				return nil, 19
+			}
+			if alternative.FileInfo.Size != item.Size {
+				note(fmt.Sprintf("signed-link size %d expected %d", alternative.FileInfo.Size, item.Size))
+				return nil, 35
+			}
+			link := alternative.DownloadLink[0].URL
+			if attempt > 0 && link == object.downloadLink {
+				note("signed-link API returned the previously refused link")
+				return nil, 33
+			}
+			if !allowDownload(link) {
+				return nil, 22
+			}
+			object.downloadLink = link
+			body, err = object.Open(ctx)
 		}
-		if len(alternative.DownloadLink) != 1 {
-			note(fmt.Sprintf("signed-link count %d", len(alternative.DownloadLink)))
-			return nil, 32
+		if err != nil {
+			return nil, 20
 		}
-		if alternative.DownloadLink[0].ID != fmt.Sprint(item.ID) {
-			note("signed-link object ID mismatch")
-			return nil, 32
+		data, readErr := io.ReadAll(io.LimitReader(body, int64(size)+1))
+		_ = body.Close()
+		if readErr == nil && len(data) == size {
+			return data, 0
 		}
-		if alternative.FileInfo.Size != item.Size {
-			note(fmt.Sprintf("signed-link size %d expected %d", alternative.FileInfo.Size, item.Size))
-			return nil, 32
+		note(fmt.Sprintf("readback bytes %d expected %d for %s", len(data), size, path.Base(target)))
+		if readErr == nil && len(data) < 4096 {
+			var problem struct {
+				Errno     *int `json:"errno"`
+				ErrorCode *int `json:"error_code"`
+			}
+			if json.Unmarshal(data, &problem) == nil {
+				if problem.Errno != nil {
+					note(fmt.Sprintf("delivery errno %d", *problem.Errno))
+					if *problem.Errno == -6 {
+						return nil, 37
+					}
+					if *problem.Errno == 400141 && signed && attempt == 0 && ctx.Err() == nil {
+						// A fresh signed link recovered this provider error; do not retry ordinary integrity failures.
+						continue
+					}
+				}
+				if problem.ErrorCode != nil {
+					note(fmt.Sprintf("delivery error_code %d", *problem.ErrorCode))
+				}
+				if problem.Errno != nil || problem.ErrorCode != nil {
+					return nil, 33
+				}
+			}
 		}
-		if !allowDownload(alternative.DownloadLink[0].URL) {
-			return nil, 22
-		}
-		object.downloadLink = alternative.DownloadLink[0].URL
-		body, err = object.Open(ctx)
-	}
-	if err != nil {
-		return nil, 20
-	}
-	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, int64(size)+1))
-	if err != nil || len(data) != size {
-		note(fmt.Sprintf("readback bytes %d expected %d", len(data), size))
 		if ctx.Err() != nil {
 			note("transfer deadline elapsed")
-		} else if err != nil {
-			note("readback stream failed")
+			return nil, 34
 		}
-		return nil, 21
+		if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			note("readback stream failed")
+			return nil, 25
+		}
+		return nil, 35
 	}
-	return data, 0
 }

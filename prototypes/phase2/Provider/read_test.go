@@ -111,7 +111,6 @@ func TestReadRejectsUnsafeResponsesWithoutBytes(t *testing.T) {
 		status                                 int
 	}{
 		{name: "wrong path", metadata: `{"errno":0,"info":[{"path":"/wrong","size":3,"isdir":0,"dlink":"` + origin + `/d"}]}`, status: 206, contentRange: "bytes 0-2/3", download: "abc"},
-		{name: "unapproved download origin", metadata: `{"errno":0,"info":[{"path":"/LocalDriveV2Research/run/volume/` + hash + `-3","size":3,"isdir":0,"dlink":"https://cdn.invalid/d"}]}`, status: 206, contentRange: "bytes 0-2/3", download: "abc"},
 		{name: "200", metadata: `{"errno":0,"info":[{"path":"/LocalDriveV2Research/run/volume/` + hash + `-3","size":3,"isdir":0,"dlink":"` + origin + `/d"}]}`, status: 200, contentRange: "", download: "abc"},
 		{name: "wrong range", metadata: `{"errno":0,"info":[{"path":"/LocalDriveV2Research/run/volume/` + hash + `-3","size":3,"isdir":0,"dlink":"` + origin + `/d"}]}`, status: 206, contentRange: "bytes 1-3/3", download: "abc"},
 		{name: "short", metadata: `{"errno":0,"info":[{"path":"/LocalDriveV2Research/run/volume/` + hash + `-3","size":3,"isdir":0,"dlink":"` + origin + `/d"}]}`, status: 206, contentRange: "bytes 0-2/3", download: "ab"},

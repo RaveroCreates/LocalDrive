@@ -9,6 +9,16 @@ using System.Text;
 
 namespace LocalDriveV2.Core.Provider;
 
+internal enum CloudReadFailure : byte { Rejected = 1, Authentication, Provider, Timeout, Length, Hash, Protocol }
+
+internal sealed class CloudReadException(CloudReadFailure reason, Exception? inner = null)
+    : IOException($"Cloud mapped read failed: {reason}", inner)
+{
+    public CloudReadFailure Reason { get; } = reason;
+}
+
+internal sealed class CloudPutRejectedException(string reason) : IOException(reason);
+
 public static class CloudBlockPipe
 {
     public const int ChunkBytes = 256 * 1024;
@@ -56,13 +66,23 @@ public static class CloudBlockPipe
                     }
                     catch (TeraBoxWriteException error)
                     {
-                        failure = "Cloud publication was rejected";
-                        if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
+                        failure = $"Provider rejected cloud PUT (code {error.Code})";
+                        CallbackTrace.Publication("cloud_put_failure", $"commit={commit} code={error.Code} {error.Message}");
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        failure = "Cloud PUT timed out";
+                        CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error=Timeout");
+                    }
+                    catch (TimeoutException)
+                    {
+                        failure = "Cloud PUT timed out";
+                        CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error=Timeout");
                     }
                     catch (IOException error)
                     {
-                        failure = "Cloud I/O or checkpoint validation failed";
-                        if (CallbackTrace.PublicationEnabled) CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
+                        failure = error is StoreIntegrityException ? "Cloud checkpoint validation failed" : "Cloud provider I/O failed";
+                        CallbackTrace.Publication("cloud_put_failure", $"commit={commit} error={error.GetType().Name}");
                     }
                     catch (ArgumentException error)
                     {
@@ -80,21 +100,33 @@ public static class CloudBlockPipe
                 continue;
             }
             if (request[36] != 0) throw new IOException("Unsupported cloud block pipe operation");
+            byte status = (byte)CloudReadFailure.Rejected;
             var data = ReadOnlyMemory<byte>.Empty;
-            if (key == receipt) data = manifest;
+            if (key == receipt) { data = manifest; status = 0; }
             else if (allowed.Contains(key))
             {
                 try
                 {
                     data = await transport.ReadRangeAsync(key, 0, ChunkBytes, ct).ConfigureAwait(false);
-                    if (data.Length != ChunkBytes || Convert.ToHexStringLower(SHA256.HashData(data.Span)) != key.Sha256)
-                        data = ReadOnlyMemory<byte>.Empty;
+                    status = data.Length != ChunkBytes ? (byte)CloudReadFailure.Length :
+                        Convert.ToHexStringLower(SHA256.HashData(data.Span)) != key.Sha256 ? (byte)CloudReadFailure.Hash : (byte)0;
                 }
-                catch (IOException) { data = ReadOnlyMemory<byte>.Empty; }
-                if (!data.IsEmpty) report(++downloads, downloadedBytes += data.Length);
+                catch (TeraBoxReadException error)
+                {
+                    status = (byte)error.Reason;
+                    CallbackTrace.Publication("cloud_read_provider_failure", $"key={key.Sha256} code={error.Code} {error.Message}");
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { status = (byte)CloudReadFailure.Timeout; }
+                catch (TimeoutException) { status = (byte)CloudReadFailure.Timeout; }
+                catch (UnauthorizedAccessException) { status = (byte)CloudReadFailure.Authentication; }
+                catch (CloudReadException error) { status = (byte)error.Reason; }
+                catch (ObjectDisposedException) { status = (byte)CloudReadFailure.Protocol; }
+                catch (IOException) { status = (byte)CloudReadFailure.Provider; }
+                if (status == 0) report(++downloads, downloadedBytes += data.Length);
             }
-            await pipe.WriteAsync(data.IsEmpty ? new byte[] { 1 } : new byte[] { 0 }, ct).ConfigureAwait(false);
-            if (!data.IsEmpty) await pipe.WriteAsync(data, ct).ConfigureAwait(false);
+            CallbackTrace.Publication(status == 0 ? "cloud_read_ack" : "cloud_read_failure", $"key={key.Sha256} status={(CloudReadFailure)status}");
+            await pipe.WriteAsync(new[] { status }, ct).ConfigureAwait(false);
+            if (status == 0) await pipe.WriteAsync(data, ct).ConfigureAwait(false);
         }
     }
 
@@ -103,11 +135,12 @@ public static class CloudBlockPipe
         await pipe.WriteAsync(Command(key, 0), ct).ConfigureAwait(false);
         var flag = new byte[1];
         await pipe.ReadExactlyAsync(flag, ct).ConfigureAwait(false);
-        if (flag[0] != 0) throw new IOException("The mapped cloud object could not be verified");
+        if (flag[0] != 0)
+            throw new CloudReadException(Enum.IsDefined((CloudReadFailure)flag[0]) ? (CloudReadFailure)flag[0] : CloudReadFailure.Protocol);
         var data = new byte[(int)key.Length];
         await pipe.ReadExactlyAsync(data, ct).ConfigureAwait(false);
         if (!string.Equals(Convert.ToHexStringLower(SHA256.HashData(data)), key.Sha256, StringComparison.OrdinalIgnoreCase))
-            throw new StoreIntegrityException("Cloud pipe content SHA-256 mismatch");
+            throw new CloudReadException(CloudReadFailure.Hash, new StoreIntegrityException("Cloud pipe payload SHA-256 mismatch"));
         return data;
     }
 
@@ -123,7 +156,8 @@ public static class CloudBlockPipe
         if (count == 0) return;
         var reason = new byte[count];
         await pipe.ReadExactlyAsync(reason, ct).ConfigureAwait(false);
-        throw new IOException(Encoding.UTF8.GetString(reason));
+        var message = Encoding.UTF8.GetString(reason);
+        throw new CloudPutRejectedException(message);
     }
 
     private static byte[] Command(ContentObjectKey key, byte op)
@@ -325,15 +359,21 @@ public sealed class CloudBlockReader : IAsyncDisposable
         if (offset < 0 || source.IsEmpty || source.Length > CloudBlockPipe.ChunkBytes - offset) throw new ArgumentOutOfRangeException(nameof(offset));
         lock (_gate)
         {
+            long waitStarted = 0;
             while (true)
             {
                 if (_closing) throw new IOException("Cloud volume is shutting down; write not accepted");
                 if (_dirty.Contains(index) || _dirty.Count < _slots) break;
                 if (_syncError is { } error) throw new IOException("Cloud sync failed; dirty data remains in the local arena", error);
                 SignalSync();
-                using var wait = CallbackTrace.Measure(CallbackTrace.Phase.SyncWait);
-                if (!Monitor.Wait(_gate, TimeSpan.FromSeconds(90)))
+                if (waitStarted == 0) waitStarted = Stopwatch.GetTimestamp();
+                var remaining = TimeSpan.FromSeconds(90) - Stopwatch.GetElapsedTime(waitStarted);
+                if (remaining <= TimeSpan.Zero)
                     throw new TimeoutException("Waiting for cloud cache space exceeded 90 seconds; dirty data remains local");
+                CallbackTrace.Publication("writer_wait", $"index={index} dirty_slots={_dirty.Count}/{_slots}");
+                using var wait = CallbackTrace.Measure(CallbackTrace.Phase.SyncWait);
+                Monitor.Wait(_gate, remaining); // Release the gate while the worker publishes and reclaims.
+                CallbackTrace.Publication("writer_wake", $"index={index} dirty_slots={_dirty.Count}/{_slots}");
             }
             if (_dirty.Contains(index)) _cache.WriteWithinChunk(index, offset, source);
             else
@@ -405,7 +445,7 @@ public sealed class CloudBlockReader : IAsyncDisposable
             long acceptedThrough;
             lock (_gate)
             {
-                if (background && _closing) return _baseReceipt;
+                if (background && (_closing || _syncError is not null)) return _baseReceipt;
                 _cache.FlushDurable();
                 sequence = checked(_baseSequence + _cache.Sequence);
                 acceptedThrough = _acceptedWriteSequence;
@@ -421,19 +461,33 @@ public sealed class CloudBlockReader : IAsyncDisposable
                 if (snapshot.Length == 0) return _baseReceipt;
             }
 
+            bool retryAvailable = background;
+            async Task PutObjectAsync(ContentObjectKey key, byte[] bytes, bool commit)
+            {
+                try { Put(key, bytes, commit, ct); }
+                catch (CloudPutRejectedException error) when (retryAvailable && error.Message is
+                    "Cloud provider I/O failed" or "Provider rejected cloud PUT (code 25)" or "Provider rejected cloud PUT (code 28)")
+                {
+                    retryAvailable = false;
+                    CallbackTrace.Publication("cloud_put_retry", $"commit={commit} key={key.Sha256}");
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                    Put(key, bytes, commit, ct);
+                }
+            }
+
             var alreadyRemote = _map.Values.Select(key => key.Sha256).ToHashSet(StringComparer.Ordinal);
             foreach (var item in snapshot)
             {
                 ct.ThrowIfCancellationRequested();
                 bool uploaded = alreadyRemote.Add(item.Hash);
-                if (uploaded) Put(new ContentObjectKey(item.Hash, CloudBlockPipe.ChunkBytes), item.Data, false, ct);
+                if (uploaded) await PutObjectAsync(new ContentObjectKey(item.Hash, CloudBlockPipe.ChunkBytes), item.Data, false).ConfigureAwait(false);
                 if (CallbackTrace.PublicationEnabled)
                     CallbackTrace.Publication("chunk_upload", $"sequence={sequence} index={item.Index} version={item.Version} hash={item.Hash} disposition={(uploaded ? "ack" : "dedup")}");
             }
             var root = ArenaCloudCheckpoint.BuildManifest(_options, _volume, sequence,
                 merged.OrderBy(entry => entry.Key).Select(entry => (entry.Key, entry.Value)).ToArray());
             var receipt = new ContentObjectKey(Convert.ToHexStringLower(SHA256.HashData(root)), root.Length);
-            Put(receipt, root, true, ct);
+            await PutObjectAsync(receipt, root, true).ConfigureAwait(false);
             if (CallbackTrace.PublicationEnabled)
                 CallbackTrace.Publication("manifest_published", $"sequence={sequence} accepted_through={acceptedThrough} receipt={receipt.Sha256}/{receipt.Length}");
             PersistBinding(_options, _volume, receipt);
@@ -465,6 +519,15 @@ public sealed class CloudBlockReader : IAsyncDisposable
         }
         catch (Exception error)
         {
+            if (background && !ct.IsCancellationRequested)
+            {
+                // Set the failure before releasing _syncGate so it cannot overwrite a newer successful publication.
+                lock (_gate)
+                {
+                    _syncError = error as IOException ?? new IOException("Cloud synchronization failed", error);
+                    Monitor.PulseAll(_gate);
+                }
+            }
             if (CallbackTrace.PublicationEnabled)
                 CallbackTrace.Publication("publication_failed", $"error={error.GetType().Name} hresult=0x{error.HResult:X8} cancellation_requested={ct.IsCancellationRequested}");
             throw;
@@ -486,20 +549,13 @@ public sealed class CloudBlockReader : IAsyncDisposable
             while (true)
             {
                 await _syncSignal.WaitAsync(ct).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false);
+                bool highWater;
+                lock (_gate) highWater = _dirty.Count >= Math.Max(1, _slots / 2);
+                if (!highWater) await Task.Delay(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false);
                 while (_syncSignal.Wait(0)) { }
                 try { await SyncNowAsync(ct, background: true).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception error)
-                {
-                    lock (_gate)
-                    {
-                        _syncError = error as IOException ?? new IOException("Cloud synchronization failed", error);
-                        Monitor.PulseAll(_gate);
-                    }
-                    await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
-                    lock (_gate) if (_dirty.Count > 0) SignalSync();
-                }
+                catch (Exception) { /* SyncNow recorded the error; explicit flush can try again. */ }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -524,13 +580,18 @@ public sealed class CloudBlockReader : IAsyncDisposable
         using var transport = CallbackTrace.Measure(CallbackTrace.Phase.Transport);
         lock (_pipeGate)
         {
-            if (_pipeFaulted) throw new IOException("Cloud data pipe is unavailable");
+            if (_pipeFaulted) throw new CloudReadException(CloudReadFailure.Protocol);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(74));
             try { return CloudBlockPipe.FetchAsync(_pipe, key, deadline.Token).GetAwaiter().GetResult(); }
-            catch (Exception error) when (error is EndOfStreamException or OperationCanceledException or StoreIntegrityException)
+            catch (CloudReadException error)
+            {
+                if (error.Reason == CloudReadFailure.Protocol || error.InnerException is StoreIntegrityException) _pipeFaulted = true;
+                throw;
+            }
+            catch (Exception error) when (error is IOException or OperationCanceledException)
             {
                 _pipeFaulted = true;
-                throw;
+                throw new CloudReadException(error is OperationCanceledException ? CloudReadFailure.Timeout : CloudReadFailure.Protocol, error);
             }
         }
     }
@@ -544,7 +605,7 @@ public sealed class CloudBlockReader : IAsyncDisposable
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(45));
             try { CloudBlockPipe.PutAsync(_pipe, key, bytes, commit, deadline.Token).GetAwaiter().GetResult(); }
-            catch (Exception error) when (error is EndOfStreamException or OperationCanceledException)
+            catch (Exception error) when (error is OperationCanceledException || error is IOException and not CloudPutRejectedException)
             {
                 _pipeFaulted = true;
                 throw;

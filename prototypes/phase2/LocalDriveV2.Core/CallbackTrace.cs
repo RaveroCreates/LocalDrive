@@ -64,7 +64,8 @@ public sealed class CallbackTrace : IDisposable
                     return $"{method?.DeclaringType?.FullName}.{method?.Name}";
                 });
                 // Exception messages and source locations may contain signed URLs or credentials.
-                stack.Add($"{item.GetType().Name}/0x{item.HResult:X8}: {string.Join(" <- ", frames)}");
+                string kind = item is Provider.CloudReadException read ? $"/{read.Reason}" : "";
+                stack.Add($"{item.GetType().Name}/0x{item.HResult:X8}{kind}: {string.Join(" <- ", frames)}");
             }
             string line = $"winspd callback failure op={operation} lba={lba} blocks={blocks} bytes={(long)blocks * 4096} fua={flush} elapsed_us={Microseconds(elapsed)} " +
                 $"status=CHECK_CONDITION/{key:X2}/{asc:X2}/00 occupied_bytes={cache?.Occupied.ToString() ?? "unknown"} dirty_slots={cache?.Dirty?.ToString() ?? "unknown"} free_dirty_slots={cache?.FreeDirty?.ToString() ?? "unknown"} " +

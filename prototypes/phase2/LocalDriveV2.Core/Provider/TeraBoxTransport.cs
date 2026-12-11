@@ -14,6 +14,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
     public const string RegionalDownloadOrigin = "https://dm-d.1024terabox.com";
     public const string UploadOrigin = "https://kul-cdata.1024terabox.com";
     public const string UploadRoute = "/rest/2.0/pcs/superfile2";
+    public const string UploadLocatorRoute = "/rest/2.0/pcs/file";
     public static bool IsSupportedOrigin(string origin) => origin is "https://www.terabox.com" or "https://terabox.com"
         or "https://www.1024terabox.com" or "https://1024terabox.com" or "https://dm.1024terabox.com";
     private readonly Process _helper;
@@ -45,8 +46,10 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         foreach (var (origin, routes) in cookies)
         {
             if ((!IsSupportedOrigin(origin) && origin != UploadOrigin && origin is not (DownloadOrigin or RegionalDownloadOrigin or RegionalDeliveryOrigin)) ||
-                (origin is DownloadOrigin or RegionalDownloadOrigin or RegionalDeliveryOrigin && routes.Keys.Any(path => path != "/")) ||
-                (origin == UploadOrigin && routes.Keys.Any(path => path != UploadRoute)) || routes.Any(entry => entry.Key is not ("/" or "/api/check/login" or "/api/list" or "/api/filemetas" or "/api/create" or "/api/precreate" or "/rest/2.0/pcs/file" or "/rest/2.0/pcs/superfile2" or "/api/home/info" or "/api/download") ||
+                (origin is DownloadOrigin or RegionalDownloadOrigin or RegionalDeliveryOrigin && routes.Keys.Any(path =>
+                    path != "/" && !(domain == "https://dm.1024terabox.com" && origin == RegionalDownloadOrigin && path == UploadLocatorRoute))) ||
+                (origin == UploadOrigin && routes.Keys.Any(path => path != UploadRoute)) || routes.Any(entry =>
+                    (entry.Key == "/main" ? origin != "https://dm.1024terabox.com" : entry.Key is not ("/" or "/api/check/login" or "/api/list" or "/api/filemetas" or "/api/create" or "/api/precreate" or "/rest/2.0/pcs/file" or "/rest/2.0/pcs/superfile2" or "/api/home/info" or "/api/download")) ||
                 string.IsNullOrEmpty(entry.Value) || System.Text.Encoding.UTF8.GetByteCount(entry.Value) > 8192 || entry.Value.Any(char.IsControl)))
                 throw new ArgumentException("Invalid local credential scope or format", nameof(cookies));
         }
@@ -75,7 +78,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
     public async Task<ReadOnlyMemory<byte>> ReadRangeAsync(ContentObjectKey key, long offset, int length, CancellationToken ct = default)
     {
         try { return await ReadRangeOnceAsync(key, offset, length, ct).ConfigureAwait(false); }
-        catch (TeraBoxReadException error) when (error.Code is 30 or 31 or 32 && !ct.IsCancellationRequested)
+        catch (TeraBoxReadException error) when (error.Code is 25 or 28 or 30 or 31 or 32 or 38 && !ct.IsCancellationRequested)
         {
             // A new helper request resolves fresh metadata and signed links. Never replay an expired URL.
             return await ReadRangeOnceAsync(key, offset, length, ct).ConfigureAwait(false);
@@ -87,12 +90,15 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         key.Validate(MaxChunk);
         if (offset < 0 || length <= 0 || offset > key.Length || length > MaxChunk || length > key.Length - offset) throw new ArgumentOutOfRangeException(nameof(length));
         var payload = BuildControl(key, offset, length);
-        var response = await RoundTripAsync(2, payload, Math.Max(768, length + 9), ct).ConfigureAwait(false);
+        byte[] response;
+        try { response = await RoundTripAsync(2, payload, Math.Max(768, length + 9), ct).ConfigureAwait(false); }
+        catch (IOException error) { throw new CloudReadException(CloudReadFailure.Protocol, error); }
         if (response.Length > 0 && response[0] != 0)
             throw new TeraBoxReadException(response[0], ReadSafeTrace(response));
-        if (response.Length < 9 || response[0] != 0) throw new IOException("TeraBox helper rejected range");
+        if (response.Length < 9 || response[0] != 0) throw new CloudReadException(CloudReadFailure.Protocol);
         var returnedOffset = BinaryPrimitives.ReadInt64LittleEndian(response.AsSpan(1, 8));
-        if (returnedOffset != offset || response.Length - 9 != length) throw new IOException("Invalid range response");
+        if (returnedOffset != offset) throw new CloudReadException(CloudReadFailure.Protocol);
+        if (response.Length - 9 != length) throw new CloudReadException(CloudReadFailure.Length);
         return response.AsMemory(9);
     }
 
@@ -109,7 +115,7 @@ public sealed class TeraBoxTransport : IObjectTransport, IAsyncDisposable
         System.Text.Encoding.ASCII.GetBytes(key.Sha256.ToLowerInvariant(), request);
         content.CopyTo(request.AsMemory(64));
         var reply = await RoundTripAsync(op, request, 768, ct).ConfigureAwait(false);
-        if (reply.Length > 1 && (reply[0] is 21 or >= 29 and <= 33))
+        if (reply.Length > 1 && (reply[0] is 13 or 21 or >= 29 and <= 33))
         {
             if (ReadSafeTrace(reply) is { } trace) throw new TeraBoxWriteException(reply[0], trace);
         }
@@ -197,7 +203,7 @@ public sealed class TeraBoxWriteException(byte code, string? host = null) : IOEx
 {
     11 => "TeraBox did not create or confirm the disposable directory.",
     12 => "TeraBox refused the exact pre-upload metadata lookup.",
-    13 => "TeraBox locateupload failed before object submission.",
+    13 => "TeraBox locateupload failed before object submission." + (host is null ? "" : " " + host),
     14 => $"V1 returned a transfer host outside the approved same-origin policy{(host is null ? "" : ": " + host)}. No credentials were forwarded.",
     15 => "The V1 backend did not obtain its upload token.",
     16 => "TeraBox did not precreate the binary object.",
@@ -219,7 +225,10 @@ public sealed class TeraBoxWriteException(byte code, string? host = null) : IOEx
     32 => "The initial download returned HTTP 403, and V1's signed-download API did not issue a validated link for the exact object. " + host,
     33 => "The signed download returned an unsupported response. " + host,
     _ => "The helper refused the binary upload request."
-});
+})
+{
+    public byte Code { get; } = code;
+}
 
 public sealed class TeraBoxReadException(byte code, string? trace = null) : IOException((code switch
 {
@@ -228,10 +237,23 @@ public sealed class TeraBoxReadException(byte code, string? trace = null) : IOEx
     19 => "TeraBox did not return the expected path and size for the requested checkpoint object.",
     21 => "The fetched checkpoint object did not match its expected length or SHA-256.",
     32 => "The initial download returned HTTP 403 and the V1 fallback did not return a validated link.",
+    34 => "The provider download deadline elapsed.",
+    35 => "The provider response did not match the expected length.",
+    36 => "The provider response did not match the expected SHA-256.",
+    37 => "The provider rejected download authentication.",
     _ => "The checkpoint object read failed. No file bytes were accepted."
 }) + (trace is null ? "" : " " + trace))
 {
     public byte Code { get; } = code;
+    internal CloudReadFailure Reason => Code switch
+    {
+        1 or 2 or 3 or 14 or 19 or 22 or 23 => CloudReadFailure.Rejected,
+        24 or 37 => CloudReadFailure.Authentication,
+        34 => CloudReadFailure.Timeout,
+        35 => CloudReadFailure.Length,
+        21 or 36 => CloudReadFailure.Hash,
+        _ => CloudReadFailure.Provider
+    };
 }
 
 public sealed class TeraBoxSignInException(byte code) : IOException(code switch

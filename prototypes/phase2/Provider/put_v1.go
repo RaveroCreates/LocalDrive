@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,9 @@ import (
 func (h *helper) objectClient() (*http.Client, *putHTTP) {
 	client := *h.client
 	wire := &putHTTP{inner: client.Transport, origin: h.origin, cookies: h.cookies[h.origin], regionalRootCookie: h.cookies["https://www.1024terabox.com"]["/"], downloadCookies: map[string]string{approvedDownloadOrigin: h.cookies[approvedDownloadOrigin]["/"], approvedRegionalDownloadOrigin: h.cookies[approvedRegionalDownloadOrigin]["/"], approvedRegionalDeliveryOrigin: h.cookies[approvedRegionalDeliveryOrigin]["/"]}, remaining: 20}
+	if h.origin == regionalWebOrigin {
+		wire.locatorCookie = h.cookies[approvedRegionalDownloadOrigin][uploadLocatorRoute]
+	}
 	client.Transport = wire
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) == 1 && req.Method == http.MethodGet && wire.download == req.URL.String() &&
@@ -39,8 +44,12 @@ func (h *helper) getVerified(path string, size int) ([]byte, byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client, wire := h.objectClient()
+	wire.readOnly = true
 	data, status := terabox.LocalDriveGet(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, size, wire.allowDownload, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
 	h.transferTrace = summarizeTransfer(wire.trace)
+	if ctx.Err() != nil {
+		return nil, 34
+	}
 	if wire.denied != 0 {
 		return nil, wire.denied
 	}
@@ -93,9 +102,12 @@ type putHTTP struct {
 	origin, download       string
 	partOrigin, partCookie string
 	regionalRootCookie     string
+	locatorCookie          string
+	signTimestamp          int64
 	downloadCookies        map[string]string
 	cookies                map[string]string
 	remaining              int
+	readOnly               bool
 	denied                 byte
 	trace                  []string
 }
@@ -115,7 +127,7 @@ func (w *putHTTP) allowDownload(link string) bool {
 		return false
 	}
 	switch u.EscapedPath() {
-	case "", "/", "/api/create", "/api/precreate", "/api/filemetas", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2":
+	case "", "/", "/main", "/api/home/info", "/api/download", "/api/create", "/api/precreate", "/api/filemetas", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2":
 		return false
 	}
 	w.download = u.String()
@@ -147,6 +159,36 @@ func (w *putHTTP) tokenPage(u *url.URL) bool {
 	return origin == w.origin || (w.origin == "https://dm.1024terabox.com" && origin == "https://www.1024terabox.com" && w.regionalRootCookie != "")
 }
 
+var regionalPageToken = regexp.MustCompile(`["']?\bbdstoken["']?\s*[:=]\s*["']([A-Za-z0-9]{32})["']`)
+
+func (w *putHTTP) readRegionalPageToken(ctx context.Context) (string, error) {
+	page, err := http.NewRequestWithContext(ctx, http.MethodGet, w.origin+"/main", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := w.RoundTrip(page)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body) // RoundTrip has already bounded the response.
+	if err != nil {
+		return "", errors.New("signed-download page unavailable")
+	}
+	var token string
+	for _, match := range regionalPageToken.FindAllSubmatch(data, -1) {
+		value := string(match[1])
+		if token != "" && token != value {
+			return "", errors.New("ambiguous signed-download page token")
+		}
+		token = value
+	}
+	if token == "" {
+		return "", errors.New("signed-download page token unavailable")
+	}
+	return token, nil
+}
+
 func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	if w.remaining == 0 {
 		w.denied = 26
@@ -162,7 +204,16 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 		w.denied = 14
 		return nil, errors.New("unapproved transfer origin")
 	}
+	locator := origin == w.origin && req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody) && u.EscapedPath() == uploadLocatorRoute && u.RawQuery == "method=locateupload"
+	regionalLocator := locator && w.origin == regionalWebOrigin
 	req = req.Clone(req.Context())
+	u = req.URL
+	if regionalLocator {
+		// Resolve only the pinned locator GET, before selecting its separate credential scope.
+		u.Host = approvedRegionalDownloadHost
+		req.Host = u.Host
+		origin = approvedRegionalDownloadOrigin
+	}
 	if download {
 		req.Header = make(http.Header)
 		if cookie := w.downloadCookies[origin]; cookie != "" {
@@ -177,7 +228,11 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !download {
 		allowed := false
 		switch u.EscapedPath() {
-		case "", "/", "/api/filemetas", "/rest/2.0/pcs/file", "/api/home/info", "/api/download":
+		case "/main":
+			allowed = origin == "https://dm.1024terabox.com" && origin == w.origin && req.Method == http.MethodGet && u.RawQuery == ""
+		case uploadLocatorRoute:
+			allowed = locator
+		case "", "/", "/api/filemetas", "/api/home/info", "/api/download":
 			allowed = req.Method == http.MethodGet
 		case "/api/create", "/api/precreate", "/rest/2.0/pcs/superfile2":
 			allowed = req.Method == http.MethodPost
@@ -191,7 +246,13 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 			path = "/"
 		}
 		cookie := w.cookies[path]
-		if isPart {
+		if regionalLocator {
+			cookie = w.locatorCookie
+			if cookie == "" {
+				w.trace = append(w.trace, "regional locateupload has no browser-scoped cookie")
+				return nil, errors.New("no cookie for regional locateupload route")
+			}
+		} else if isPart {
 			cookie = w.partCookie
 			req.Header.Del("Referer")
 		} else if tokenPage && origin != w.origin {
@@ -203,14 +264,43 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, errors.New("no cookie for backend route")
 		}
 		req.Header.Set("Cookie", cookie)
+		if origin == "https://dm.1024terabox.com" && origin == w.origin && (path == "/api/home/info" || path == "/api/download") {
+			// The regional web API signs with its own timestamp and same-origin page token.
+			query := req.URL.Query()
+			query.Set("web", "1")
+			if path == "/api/download" {
+				if w.signTimestamp <= 0 {
+					return nil, errors.New("signed-download server timestamp unavailable")
+				}
+				token, err := w.readRegionalPageToken(req.Context())
+				if err != nil {
+					w.trace = append(w.trace, "same-origin signed-download page token unavailable")
+					return nil, err
+				}
+				query.Set("bdstoken", token)
+				query.Set("timestamp", strconv.FormatInt(w.signTimestamp, 10))
+			}
+			req.URL.RawQuery = query.Encode()
+			req.Header.Set("Referer", w.origin+"/main")
+		}
 	}
 	resp, err := w.inner.RoundTrip(req)
 	if err != nil {
 		w.denied = 25
+		if w.readOnly {
+			w.denied = readNetworkFailure(err)
+			w.trace = append(w.trace, fmt.Sprintf("%s request failure code %d", safeTokenRoute(u), w.denied))
+		}
 		return nil, errors.New("provider request failed")
 	}
-	if download || u.Path == "/api/download" || u.Path == "/api/home/info" {
+	if download || u.Path == "/api/download" || u.Path == "/api/home/info" || (w.readOnly && u.Path == "/api/filemetas") {
 		w.trace = append(w.trace, fmt.Sprintf("%s HTTP %d cookie %t", safeTokenRoute(u), resp.StatusCode, req.Header.Get("Cookie") != ""))
+		if download && resp.StatusCode == http.StatusOK {
+			w.trace = append(w.trace, fmt.Sprintf("delivery declared bytes %d JSON %t", resp.ContentLength, strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json")))
+		}
+	}
+	if locator {
+		w.trace = append(w.trace, fmt.Sprintf("locateupload %s HTTP %d scoped-cookie %t", u.Hostname(), resp.StatusCode, req.Header.Get("Cookie") != ""))
 	}
 	if download && resp.StatusCode == http.StatusFound && origin == approvedRegionalDownloadOrigin {
 		if target, err := u.Parse(resp.Header.Get("Location")); err == nil && target.User == nil && target.Fragment == "" &&
@@ -256,6 +346,12 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 		if resp.StatusCode == 429 {
 			w.denied = 28
 		}
+		if w.readOnly && resp.StatusCode == http.StatusUnauthorized {
+			w.denied = 37
+		}
+		if w.readOnly && resp.StatusCode >= 500 {
+			w.denied = 38
+		}
 		return nil, errors.New("provider response refused")
 	}
 	if download {
@@ -269,13 +365,15 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	if u.Path == "/api/home/info" {
 		var info struct {
 			Data struct {
-				Sign1 string
-				Sign3 string
+				Sign1     string
+				Sign3     string
+				Timestamp int64
 			}
 		}
 		if json.Unmarshal(data, &info) != nil || info.Data.Sign1 == "" || info.Data.Sign3 == "" {
 			return nil, errors.New("V1 download signing inputs unavailable")
 		}
+		w.signTimestamp = info.Data.Timestamp
 	}
 	resp.Header.Del("Url-Domain-Prefix")
 	resp.Body = io.NopCloser(bytes.NewReader(data))
