@@ -355,7 +355,14 @@ internal sealed class SignInWindow : Window
         catch (IOException) { if (!_closed) _status.Text = "Arena or receipt I/O failed. No successful restore was reported."; }
         catch (OperationCanceledException) { if (!_closed) _status.Text = "Binary transfer timed out or canceled; no verification receipt."; }
         catch (Exception) { if (!_closed) _status.Text = "The bounded V1 transfer did not produce a verification receipt."; }
-        finally { if (!_closed && serving) _files.IsEnabled = true; }
+        finally
+        {
+            if (!_closed && serving)
+            {
+                _files.IsEnabled = true;
+                _upload.IsEnabled = _transport is not null;
+            }
+        }
     }
 
     private async Task RunArenaOperationAsync(ArenaOperation operation)

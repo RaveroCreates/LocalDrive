@@ -1,6 +1,6 @@
 # LocalDrive V2 WinSpd volume
 
-The x64 host uses the existing WinSpd managed SDK and `ArenaChunkStore`. Windows owns the filesystem and ACLs. Writes return only after the engine flushes the slot and the WAL commit marker. WinSpd caching and UNMAP are disabled. A single 4 KiB sector per callback keeps each write within one atomic chunk commit; this is slow and must not be used to predict Steam performance. The host supports on-demand reads from a trusted TeraBox checkpoint in `cloud-read` mode. Continuous cloud writeback is not implemented.
+The x64 host uses the existing WinSpd managed SDK and `ArenaChunkStore`. Windows owns the filesystem and ACLs. Writes return only after the engine flushes the slot and the WAL commit marker. WinSpd caching and UNMAP are disabled. A single 4 KiB sector per callback keeps each write within one atomic chunk commit; this is slow and must not be used to predict Steam performance. The host supports on-demand reads from a trusted TeraBox checkpoint in `cloud-read` mode. The disposable writable modes also support background publication; their write-pressure acceptance tests are separate from lifecycle verification.
 
 ## Reproduce locally
 
@@ -27,5 +27,17 @@ LocalDriveV2.WinSpd cloud-read NEW_CACHE_DIR VOLUME_GUID LOGICAL_BYTES BUDGET_BY
 The current-user-only pipe serves only digest keys from that manifest. The elevated host verifies the pipe owner's process ID. On a miss it verifies the full chunk before caching it and serving a sector. The fixed arena replaces a cache slot on collision; it never needs to hold the whole disk. Failed mapped reads propagate as I/O errors, not zeroes; genuine holes return zeroes. A refused download link can be re-resolved once, without retrying integrity failures. Use a fresh cache directory on each mount; the prior cache is not loaded.
 
 **Live check:** existing checkpoint, 2,124-byte manifest and 52 mapped chunks. Zero data chunks at startup. Windows mounted the disk read-only as native NTFS on `F:\`: 10 data chunks fetched through mount and volume setup, then 4 more during the 1 MiB fixture read. Total 14 chunks (3.50 MiB), excluding the manifest. File SHA-256 was `91EDB83A5CC73D795A57DAE8E87B623EB6F86F80A0209631B564624772993CC1`, matching the source. Cache arena reservation was 127.76 MiB, not 127.76 MiB downloaded. Safe dismount passed and both previous arenas were preserved. No full restore was run, and no live expiry was forced during this check.
+
+## Disposable writable lifecycle verification
+
+Run the current TeraBox probe with `--serve-cloud-write` and authenticate through the embedded browser. Start the writable pipe for the disposable checkpoint. The lifecycle controller consumes a JSON record with `pid`, `pipe`, `cache`, `volume` (GUID without hyphens), `logical`, `budget` (40 MiB), and `receipt` (absolute path to the trusted checkpoint receipt). Run from the same Windows session, elevated with standard UAC:
+
+```powershell
+python WinSpdLifecycle.py cycle $VolumeGuid 1073741824 --partition $ExpectedGptPartitionGuid --session $PipeSessionJson --dotnet $DotnetExe --host $WinSpdDll
+```
+
+`inventory` reports boot uptime, driver state, process candidates and matching PnP interfaces. `probe` diagnoses the enrolled device without modifying it by default. `run` accepts `status`, `restart`, or `stop` on stdin. `cycle` checks three stop/restart transitions and does a final stop without writing a test payload. The first pipe must already be ready; subsequent starts ask the same authenticated provider window to reopen the pipe against the bound checkpoint. Transport rearming uses the probe's UI Automation controls (`comtypes`) and does not inspect browser credentials.
+
+The lifecycle controller waits for PnP and verifies the full device storage ID, geometry, exact enrolled GPT partition, volume extent, writable mode and native NTFS before assigning a free letter or touching the volume. It does not format or clear read-only/offline flags. Stop requires a volume flush, an exclusive lock, a second flush and dismount before requesting host exit. If Windows refuses the lock after bounded retries, the controller leaves the disk mounted. The legacy detach path requires exact arguments on a held process handle; its explicit disposable discard option is separate and never counts as a clean stop. On failures, consult the JSON stage output and per-host stderr. For lock diagnostics, pass `--handle-tool` the absolute path to a Microsoft-signed Sysinternals `handle64.exe` you have verified. The tool lists candidates by the owned volume’s NT name and drive letter, without closing any handles or recording file paths.
 
 Vendor attribution: [WinSpd – Windows Storage Proxy Driver](https://github.com/winfsp/winspd), Copyright (C) Bill Zissimopoulos. No driver binary is included in this repository.
