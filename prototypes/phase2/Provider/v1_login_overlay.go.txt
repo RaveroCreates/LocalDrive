@@ -49,13 +49,13 @@ func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, coo
 
 // LocalDrivePutVerified uses the pinned V1 multipart calls with one part and no
 // overwrite. Its caller confines all requests and credential destinations.
-func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly bool, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool, note func(string)) byte {
+func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly, volumePrepared bool, cachedUploadHost string, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool, note func(string)) byte {
 	if config.SetConfigPath("") != nil {
 		return 10
 	}
 	opt := &Options{Cookie: valuedCookie(cookie), Domain: origin, UploadThreads: 1}
 	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: opt, client: rest.NewClient(client), jsToken: sessionToken}
-	if !verifyOnly {
+	if !verifyOnly && !volumePrepared {
 		volume := path.Dir(target)
 		run := path.Dir(volume)
 		for _, dir := range []string{run, volume} {
@@ -72,7 +72,8 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 		if !api.ErrIsNum(err, -9) {
 			return 12
 		}
-		for attempt := 0; ; attempt++ {
+		f.uploadHost = cachedUploadHost
+		for attempt := 0; f.uploadHost == ""; attempt++ {
 			err = f.apiFileLocateUpload(ctx)
 			if err == nil {
 				break

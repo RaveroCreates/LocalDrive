@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	libpath "path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -60,7 +61,12 @@ func (h *helper) putVerified(path string, data []byte, verifyOnly bool) byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client, wire := h.objectClient()
-	result := terabox.LocalDrivePutVerified(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, data, verifyOnly, func(link string) bool {
+	cachedHost := ""
+	if h.origin == regionalWebOrigin && wire.locatorCookie != "" && time.Now().Before(h.regionalLocatorUntil) {
+		cachedHost = strings.TrimPrefix(approvedUploadOrigin, "https://")
+	}
+	volumePath := libpath.Dir(path)
+	result := terabox.LocalDrivePutVerified(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, data, verifyOnly, h.preparedVolumePath == volumePath, cachedHost, func(link string) bool {
 		if parsed, err := url.Parse(link); err == nil {
 			h.transferHost = parsed.Hostname()
 		}
@@ -83,6 +89,15 @@ func (h *helper) putVerified(path string, data []byte, verifyOnly bool) byte {
 		return true
 	}, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
 	h.transferTrace = summarizeTransfer(wire.trace)
+	if !verifyOnly && result == 0 && wire.denied == 0 {
+		h.preparedVolumePath = volumePath
+	}
+	if result != 0 || wire.denied != 0 {
+		h.preparedVolumePath = ""
+		h.regionalLocatorUntil = time.Time{}
+	} else if !wire.locatorUntil.IsZero() {
+		h.regionalLocatorUntil = wire.locatorUntil
+	}
 	if wire.denied != 0 {
 		return wire.denied
 	}
@@ -103,6 +118,7 @@ type putHTTP struct {
 	partOrigin, partCookie string
 	regionalRootCookie     string
 	locatorCookie          string
+	locatorUntil           time.Time
 	signTimestamp          int64
 	downloadCookies        map[string]string
 	cookies                map[string]string
@@ -187,6 +203,19 @@ func (w *putHTTP) readRegionalPageToken(ctx context.Context) (string, error) {
 		return "", errors.New("signed-download page token unavailable")
 	}
 	return token, nil
+}
+
+func regionalLocatorTTL(data []byte) time.Duration {
+	var reply struct {
+		Errno     *int
+		ErrorCode int `json:"error_code"`
+		Host      string
+		Expire    int64
+	}
+	if json.Unmarshal(data, &reply) != nil || reply.Errno == nil || *reply.Errno != 0 || reply.ErrorCode != 0 || "https://"+reply.Host != approvedUploadOrigin || reply.Expire <= 0 {
+		return 0
+	}
+	return time.Duration(min(reply.Expire, int64(86400))) * time.Second
 }
 
 func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -361,6 +390,11 @@ func (w *putHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil || len(data) > 1<<20 {
 		return nil, errors.New("provider reply exceeds bound")
+	}
+	if regionalLocator {
+		if ttl := regionalLocatorTTL(data); ttl > 0 {
+			w.locatorUntil = time.Now().Add(ttl)
+		}
 	}
 	if u.Path == "/api/home/info" {
 		var info struct {

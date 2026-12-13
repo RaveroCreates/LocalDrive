@@ -1,0 +1,871 @@
+package terabox
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"sort"
+	libPath "path"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rclone/rclone/backend/terabox/api"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/lib/rest"
+)
+
+const benchLocatorOrigin = "https://dm-d.1024terabox.com"
+const benchUploadOrigin = "https://kul-cdata.1024terabox.com"
+const benchDeliveryOrigin = "https://kul-ddata.1024terabox.com"
+const benchMiB int64 = 1 << 20
+const benchUploadChunkBytes int64 = 4 * benchMiB
+const benchMultipartOverhead int64 = 64 << 10
+const benchUploadAttemptsPerPart = 2
+
+// BenchRequest contains sanitized measurements; redirect targets omit queries and redact long path tokens.
+type BenchRequest struct {
+	Method        string  `json:"method"`
+	Host          string  `json:"host"`
+	Route         string  `json:"route"`
+	Status        int     `json:"status"`
+	LatencyMS     float64 `json:"latencyMs"`
+	FirstByteMS   float64 `json:"ttfbMs"`
+	BodyMS        float64 `json:"bodyMs"`
+	Reused        bool    `json:"connectionReused"`
+	RequestBytes  int64   `json:"requestBytes"`
+	ResponseBytes int64   `json:"responseBytes"`
+	RangeStart    int64   `json:"rangeStart"`
+	RangeLength   int64   `json:"rangeLength"`
+	ContentRange  string  `json:"contentRange"`
+	RedirectClass string  `json:"redirectClass,omitempty"`
+	RedirectTarget string `json:"redirectTarget,omitempty"`
+	RequestTarget  string `json:"requestTarget,omitempty"`
+	Errno         *int    `json:"errno,omitempty"`
+	Protocol      string  `json:"protocol,omitempty"`
+	ConnectionID  int64   `json:"connectionId,omitempty"`
+	DNSMS         float64 `json:"dnsMs,omitempty"`
+	ConnectMS     float64 `json:"connectMs,omitempty"`
+	TLSHandshakeMS float64 `json:"tlsHandshakeMs,omitempty"`
+	AltSvcProtocols []string `json:"altSvcProtocols,omitempty"`
+}
+
+type BenchSession struct {
+	fs        *Fs
+	transport *http.Transport
+	client    *http.Client
+	root      string
+	policy    *benchPolicy
+}
+type BenchTransportOptions struct {
+	HTTP1Only bool
+	MaxConnsPerHost int
+}
+func BenchTransportOptionsValid(options BenchTransportOptions) bool {
+	return options.MaxConnsPerHost >= 0 && options.MaxConnsPerHost <= 4
+}
+func BenchAltSvcProtocols(value string) []string {
+	seen := make(map[string]bool)
+	for _, item := range strings.Split(value, ",") {
+		protocol, _, _ := strings.Cut(strings.TrimSpace(item), "=")
+		protocol = strings.ToLower(strings.TrimSpace(protocol))
+		if protocol == "" { continue }
+		valid := true
+		for _, r := range protocol { if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') { valid = false; break } }
+		if valid { seen[protocol] = true }
+	}
+	result := make([]string, 0, len(seen))
+	for protocol := range seen { result = append(result, protocol) }
+	sort.Strings(result)
+	return result
+}
+
+type benchUploadStage struct {
+	name string
+	payloadLimit, filesLimit int64
+	payloadBytes, filesStarted int64
+	wireLimit, wireBytes, requestCount int64
+	active *benchObjectUpload
+}
+
+type benchObjectUpload struct {
+	path string
+	size int64
+	attempts map[int]int
+}
+
+type BenchUploadMetrics struct {
+	Stage string `json:"stage"`
+	PayloadBytes int64 `json:"payloadBytes"`
+	MultipartRequestBytes int64 `json:"multipartRequestBytes"`
+	MultipartRequestLimitBytes int64 `json:"multipartRequestLimitBytes"`
+	MultipartRequests int64 `json:"multipartRequests"`
+	MaxAttemptsPerPart int `json:"maxAttemptsPerPart"`
+}
+type BenchBatchLinkSummary struct {
+	Requested int `json:"requested"`
+	Received int `json:"received"`
+	Hosts []string `json:"hosts"`
+	ExpiryHintsSeconds []int64 `json:"expiryHintsSeconds,omitempty"`
+}
+type BenchByteRange struct { Start int64; Length int64 }
+
+type benchObject struct {
+	fs.Object
+	session *BenchSession
+}
+type replayReadCloser struct {
+	io.Reader
+	io.Closer
+}
+type benchRangeResponseError struct { status int }
+func (e *benchRangeResponseError) Error() string { return "provider did not honor byte range" }
+
+type benchPolicy struct {
+	inner   http.RoundTripper
+	origin  string
+	root    string
+	cookies map[string]map[string]string
+	observe func(BenchRequest)
+	connectionMu sync.Mutex
+	connections map[net.Conn]int64
+	nextConnectionID int64
+	uploadMu sync.Mutex
+	uploadStage *benchUploadStage
+}
+
+func NewBenchSession(ctx context.Context, origin string, cookies map[string]map[string]string, token, runID string, observe func(BenchRequest)) (*BenchSession, error) {
+	return NewBenchSessionWithTransportOptions(ctx, origin, cookies, token, runID, observe, BenchTransportOptions{})
+}
+func NewBenchSessionWithTransportOptions(ctx context.Context, origin string, cookies map[string]map[string]string, token, runID string, observe func(BenchRequest), options BenchTransportOptions) (*BenchSession, error) {
+	if !BenchTransportOptionsValid(options) { return nil, errors.New("invalid benchmark transport options") }
+	maxConns := options.MaxConnsPerHost
+	if maxConns == 0 { maxConns = 2 }
+	if origin != "https://dm.1024terabox.com" && origin != "https://www.1024terabox.com" && origin != "https://www.terabox.com" {
+		return nil, errors.New("unsupported authenticated origin")
+	}
+	if token != "" && !ValidBenchToken(token) {
+		return nil, errors.New("invalid provider page token")
+	}
+	root, err := BenchRunRoot(runID)
+	if err != nil { return nil, err }
+	if !validBenchCookies(cookies) {
+		return nil, errors.New("invalid scoped browser cookie set")
+	}
+	cookie := cookies[origin]["/api/check/login"]
+	if cookie == "" {
+		return nil, errors.New("scoped login cookie unavailable")
+	}
+	if err := config.SetConfigPath(""); err != nil {
+		return nil, errors.New("cannot disable persistent Rclone config")
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.MaxIdleConns = 8
+	tr.MaxIdleConnsPerHost = maxConns
+	tr.MaxConnsPerHost = maxConns
+	tr.ForceAttemptHTTP2 = !options.HTTP1Only
+	if options.HTTP1Only {
+		tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSHandshakeTimeout = 20 * time.Second
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	policy := &benchPolicy{inner: tr, origin: origin, root: root, cookies: cookies, observe: observe, connections: make(map[net.Conn]int64)}
+	client := &http.Client{Transport: policy, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) <= 2 && len(via) > 0 && req.Method == http.MethodGet && BenchHomepageRedirectAllowed(via[0].URL.String(), req.URL.String()) { return nil }
+		if len(via) == 1 && req.Method == http.MethodGet && BenchRegionalDownloadRedirectAllowed(via[0].URL.String(), req.URL.String()) { return nil }
+		return http.ErrUseLastResponse
+	}}
+	f := &Fs{name: "terabox-benchmark", baseURL: origin, opt: &Options{Cookie: cookie, Domain: origin, UploadThreads: 1}, jsToken: token}
+	f.client = rest.NewClient(client)
+	if err := f.apiCheckLogin(ctx); err != nil {
+		return nil, err
+	}
+	return &BenchSession{fs: f, transport: tr, client: client, root: root, policy: policy}, nil
+}
+
+func BenchUploadStageWireLimit(stage string, payload int64, files int) (int64, error) {
+	var wantPayload int64
+	var wantFiles int
+	switch stage {
+	case "single-1MiB": wantPayload, wantFiles = 1*benchMiB, 1
+	case "single-16MiB": wantPayload, wantFiles = 16*benchMiB, 1
+	case "single-64MiB": wantPayload, wantFiles = 64*benchMiB, 1
+	case "single-128MiB": wantPayload, wantFiles = 128*benchMiB, 1
+	case "single-256MiB": wantPayload, wantFiles = 256*benchMiB, 1
+	case "eight-128MiB": wantPayload, wantFiles = 8*128*benchMiB, 8
+	case "eight-256MiB": wantPayload, wantFiles = 8*256*benchMiB, 8
+	case "mixed-upload-read": wantPayload, wantFiles = 4*128*benchMiB, 4
+	default: return 0, errors.New("unknown benchmark upload stage")
+	}
+	if payload != wantPayload || files != wantFiles || payload%int64(files) != 0 { return 0, errors.New("benchmark upload stage exceeds its fixed plan") }
+	perFile := payload / int64(files)
+	chunks := int64(files) * ((perFile + benchUploadChunkBytes - 1) / benchUploadChunkBytes)
+	return payload*int64(benchUploadAttemptsPerPart) + chunks*benchMultipartOverhead*int64(benchUploadAttemptsPerPart), nil
+}
+
+func (s *BenchSession) BeginUploadStage(stage string, payload int64, files int) error {
+	wireLimit, err := BenchUploadStageWireLimit(stage, payload, files)
+	if err != nil { return err }
+	s.policy.uploadMu.Lock()
+	defer s.policy.uploadMu.Unlock()
+	if s.policy.uploadStage != nil { return errors.New("previous upload stage is still active") }
+	s.policy.uploadStage = &benchUploadStage{name: stage, payloadLimit: payload, filesLimit: int64(files), wireLimit: wireLimit}
+	return nil
+}
+
+func (s *BenchSession) EndUploadStage() (BenchUploadMetrics, error) {
+	s.policy.uploadMu.Lock()
+	defer s.policy.uploadMu.Unlock()
+	stage := s.policy.uploadStage
+	if stage == nil { return BenchUploadMetrics{}, errors.New("no active upload stage") }
+	s.policy.uploadStage = nil
+	if stage.active != nil || stage.payloadBytes != stage.payloadLimit || stage.filesStarted != stage.filesLimit || stage.wireBytes > stage.wireLimit {
+		return BenchUploadMetrics{}, errors.New("benchmark upload stage exceeded or missed its fixed budget")
+	}
+	return BenchUploadMetrics{Stage:stage.name, PayloadBytes:stage.payloadBytes, MultipartRequestBytes:stage.wireBytes, MultipartRequestLimitBytes:stage.wireLimit, MultipartRequests:stage.requestCount, MaxAttemptsPerPart:benchUploadAttemptsPerPart}, nil
+}
+
+func BenchUploadPartWithinLimit(size int64, partSeq int, bodyBytes int64, attempt int) bool {
+	if size <= 0 || partSeq < 0 || attempt < 1 || attempt > benchUploadAttemptsPerPart { return false }
+	offset := int64(partSeq) * benchUploadChunkBytes
+	if offset >= size { return false }
+	want := size - offset
+	if want > benchUploadChunkBytes { want = benchUploadChunkBytes }
+	return bodyBytes >= want && bodyBytes <= want+benchMultipartOverhead
+}
+
+func (p *benchPolicy) beginUpload(path string, size int64) error {
+	p.uploadMu.Lock()
+	defer p.uploadMu.Unlock()
+	stage := p.uploadStage
+	if stage == nil || stage.active != nil || size <= 0 || stage.payloadBytes+size > stage.payloadLimit || stage.filesStarted >= stage.filesLimit || !strings.HasPrefix(path, p.root+"/") || !BenchObjectNameAllowed(strings.TrimPrefix(path, p.root+"/")) {
+		return errors.New("upload is outside its stage budget")
+	}
+	stage.payloadBytes += size
+	stage.filesStarted++
+	stage.active = &benchObjectUpload{path:path, size:size, attempts:make(map[int]int)}
+	return nil
+}
+
+func (p *benchPolicy) endUpload() {
+	p.uploadMu.Lock()
+	if p.uploadStage != nil { p.uploadStage.active = nil }
+	p.uploadMu.Unlock()
+}
+
+func (p *benchPolicy) reserveUploadPart(req *http.Request) error {
+	p.uploadMu.Lock()
+	defer p.uploadMu.Unlock()
+	stage := p.uploadStage
+	if stage == nil || stage.active == nil { return errors.New("multipart upload outside active stage") }
+	active := stage.active
+	if req.URL.Query().Get("path") != active.path { return errors.New("multipart upload path mismatch") }
+	partSeq, err := strconv.Atoi(req.URL.Query().Get("partseq"))
+	if err != nil { return errors.New("invalid multipart part sequence") }
+	attempt := active.attempts[partSeq] + 1
+	if !BenchUploadPartWithinLimit(active.size, partSeq, req.ContentLength, attempt) || stage.wireBytes+req.ContentLength > stage.wireLimit {
+		return errors.New("multipart upload stage budget exceeded")
+	}
+	active.attempts[partSeq] = attempt
+	stage.wireBytes += req.ContentLength
+	stage.requestCount++
+	return nil
+}
+
+func (s *BenchSession) owns(remote string) bool {
+	if !strings.HasPrefix(remote, s.root+"/") { return false }
+	return BenchObjectNameAllowed(strings.TrimPrefix(remote, s.root+"/"))
+}
+
+func BenchObjectNameAllowed(name string) bool {
+	if name == "" || strings.ContainsAny(name, "/\\\\") || !strings.HasSuffix(name, ".bin") || strings.Contains(name, "..") { return false }
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' { c += 'a' - 'A' }
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
+	}
+	return true
+}
+
+func ValidBenchToken(token string) bool {
+	if len(token) < 8 || len(token) > 2048 { return false }
+	for i := 0; i < len(token); i++ { if token[i] < 33 || token[i] > 126 { return false } }
+	return true
+}
+
+func BenchRequestTarget(u *url.URL) string {
+	if u == nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" { return "invalid" }
+	return "https://" + strings.ToLower(u.Hostname())
+}
+
+func BenchSignedDownloadLinkAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.User == nil && u.Port() == "" && u.Fragment == "" && strings.EqualFold(u.Hostname(), "dm-d.1024terabox.com")
+}
+func BenchCanRefreshSignedRange(status int) bool { return status == http.StatusOK }
+func BenchDeliveryErrorCode(body []byte) (int, bool) {
+	if len(body) == 0 || len(body) > 4096 { return 0, false }
+	var payload struct { Errno *int `json:"errno"`; ErrorCode *int `json:"error_code"` }
+	if json.Unmarshal(body, &payload) != nil { return 0, false }
+	if payload.Errno != nil { return *payload.Errno, true }
+	if payload.ErrorCode != nil { return *payload.ErrorCode, true }
+	return 0, false
+}
+
+func BenchRedirectTarget(base, location string) string {
+	baseURL, err := url.Parse(base)
+	if err != nil { return "invalid" }
+	ref, err := url.Parse(location)
+	if err != nil { return "invalid" }
+	target := baseURL.ResolveReference(ref)
+	if target.Hostname() == "" { return "invalid" }
+	parts := strings.Split(target.EscapedPath(), "/")
+	for i, part := range parts {
+		decoded, err := url.PathUnescape(part)
+		if err != nil { return "invalid" }
+		if len(decoded) >= 24 && strings.Trim(decoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") == "" { parts[i] = "[redacted]" }
+	}
+	return target.Scheme + "://" + strings.ToLower(target.Hostname()) + strings.Join(parts, "/")
+}
+
+func BenchRedirectClass(base, location string) string {
+	if location == "" { return "missing" }
+	baseURL, err := url.Parse(base); if err != nil { return "invalid" }
+	ref, err := url.Parse(location); if err != nil { return "invalid" }
+	target := baseURL.ResolveReference(ref)
+	if target.Scheme != "https" || target.User != nil || target.Port() != "" || target.Fragment != "" || !isBenchProviderHost(target.Hostname()) { return "unapproved-host" }
+	path := "other"
+	switch target.Path { case "", "/": path="root"; case "/main": path="main"; case "/disk": path="disk"; case "/disk/home", "/disk/home/": path="disk-home"; case "/login": path="login" }
+	if path == "other" { switch { case strings.HasPrefix(target.EscapedPath(), "/disk/"): path="disk-subpath"; case strings.HasPrefix(target.EscapedPath(), "/api/"): path="api"; case strings.HasPrefix(target.EscapedPath(), "/rest/"): path="rest"; case strings.HasPrefix(target.EscapedPath(), "/login/"): path="login-subpath" } }
+	return strings.ToLower(target.Hostname()) + ":" + path
+}
+
+func BenchRegionalDownloadRedirectAllowed(source, target string) bool {
+	src, err1 := url.Parse(source)
+	dst, err2 := url.Parse(target)
+	return err1 == nil && err2 == nil && src.Scheme == "https" && dst.Scheme == "https" && src.User == nil && dst.User == nil && src.Port() == "" && dst.Port() == "" && src.Fragment == "" && dst.Fragment == "" && strings.EqualFold(src.Hostname(), "dm-d.1024terabox.com") && strings.EqualFold(dst.Hostname(), "kul-ddata.1024terabox.com")
+}
+
+func BenchHomepageRedirectAllowed(source, target string) bool {
+	src, err1 := url.Parse(source)
+	dst, err2 := url.Parse(target)
+	if err1 != nil || err2 != nil || src.Scheme != "https" || dst.Scheme != "https" || src.User != nil || dst.User != nil || src.Port() != "" || dst.Port() != "" || src.Fragment != "" || dst.Fragment != "" { return false }
+	if !isBenchProviderHost(src.Hostname()) || !isBenchProviderHost(dst.Hostname()) || (src.Path != "" && src.Path != "/") { return false }
+	return dst.Path == "" || dst.Path == "/"
+}
+
+func isBenchProviderHost(host string) bool {
+	switch strings.ToLower(host) { case "dm.1024terabox.com", "www.1024terabox.com", "www.terabox.com": return true; default: return false }
+}
+
+func BenchRouteLabel(path string) string {
+	switch path {
+	case "/rest/2.0/pcs/file", "/rest/2.0/membership/proxy/user", "/rest/2.0/pcs/superfile2": return strings.TrimPrefix(path, "/")
+	default: return "other"
+	}
+}
+
+func BenchLocatorRouteAllowed(host, method, path, operation string) bool {
+	return strings.EqualFold(host, "dm-d.1024terabox.com") && method == http.MethodGet && path == "/rest/2.0/pcs/file" && operation == "locateupload"
+}
+
+func BenchCookie(scoped, primary string) string {
+	if scoped != "" { return scoped }
+	return primary
+}
+
+func validBenchCookies(cookies map[string]map[string]string) bool {
+	allowedOrigins := map[string]bool{"https://dm.1024terabox.com": true, "https://www.1024terabox.com": true, "https://www.terabox.com": true, benchLocatorOrigin: true, benchUploadOrigin: true, benchDeliveryOrigin: true}
+	if len(cookies) > 8 {
+		return false
+	}
+	for origin, routes := range cookies {
+		if !allowedOrigins[origin] || len(routes) > 16 {
+			return false
+		}
+		for path, value := range routes {
+			if !allowedBenchCookiePath(path) || len(value) == 0 || len(value) > 8192 || strings.ContainsAny(value, string([]byte{13, 10, 0})) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func allowedBenchCookiePath(path string) bool {
+	switch path {
+	case "/", "/main", "/disk", "/disk/home", "/disk/home/", "/api/check/login", "/api/list", "/api/filemetas", "/api/create", "/api/precreate", "/api/download", "/api/home/info", "/rest/2.0/membership/proxy/user", "/api/filemanager", "/rest/2.0/pcs/file", "/rest/2.0/pcs/superfile2":
+		return true
+	default:
+		return false
+	}
+}
+
+func BenchRunRoot(runID string) (string, error) {
+	if len(runID) != 32 || strings.Trim(runID, "0123456789abcdef") != "" { return "", errors.New("invalid benchmark run id") }
+	return "/LocalDriveV2Research/ldv2-bench-" + runID, nil
+}
+
+func (s *BenchSession) CleanupRunRoot(ctx context.Context, runID string) error {
+	root, err := BenchRunRoot(runID)
+	if err != nil { return err }
+	err = s.fs.Rmdir(ctx, root)
+	if errors.Is(err, fs.ErrorDirNotFound) || api.ErrIsNum(err, -9) { return nil }
+	return err
+}
+
+func (s *BenchSession) Mkdir(ctx context.Context, remote string) error {
+	if remote != s.root {
+		return errors.New("refusing non-benchmark directory")
+	}
+	return s.fs.Mkdir(ctx, remote)
+}
+func (s *BenchSession) Rmdir(ctx context.Context, remote string) error {
+	if remote != s.root {
+		return errors.New("refusing non-benchmark directory")
+	}
+	return s.fs.Rmdir(ctx, remote)
+}
+func (s *BenchSession) Upload(ctx context.Context, remote string, size int64, in io.Reader) error {
+	if size <= 0 || !s.owns(remote) { return errors.New("refusing upload outside benchmark directory") }
+	path := s.fs.opt.Enc.FromStandardPath(TBPath(remote))
+	if err := s.policy.beginUpload(TBPath(path), size); err != nil { return err }
+	defer s.policy.endUpload()
+	return s.fs.apiFileUpload(ctx, path, size, time.Now(), in, nil, 0)
+}
+func (s *BenchSession) Object(ctx context.Context, remote string) (fs.Object, error) {
+	if !s.owns(remote) {
+		return nil, errors.New("refusing object outside benchmark directory")
+	}
+	o, err := s.fs.NewObject(ctx, remote)
+	if err != nil { return nil, err }
+	return &benchObject{Object:o, session:s}, nil
+}
+func (o *benchObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	obj, ok := o.Object.(*Object)
+	if !ok { return nil, errors.New("unexpected provider object type") }
+	if obj.downloadLink == "" {
+		item, err := obj.fs.apiItemInfo(ctx, obj.fs.opt.Enc.FromStandardPath(libPath.Join(obj.fs.root, obj.remote)), true)
+		if err != nil { return nil, err }
+		obj.downloadLink = item.DownloadLink
+	}
+	link, err := url.Parse(obj.downloadLink)
+	if err != nil { return nil, errors.New("invalid provider download URL") }
+	if link.Scheme == "https" && link.User == nil && link.Port() == "" && strings.EqualFold(link.Hostname(), "dm-d.terabox.com") {
+		obj.downloadLink, err = o.session.signedDownloadLink(ctx, obj)
+		if err != nil { return nil, err }
+	}
+	body, err := obj.Open(ctx, options...)
+	if err != nil {
+		var rangeErr *benchRangeResponseError
+		if !errors.As(err, &rangeErr) || !BenchCanRefreshSignedRange(rangeErr.status) { return nil, err }
+		fresh, linkErr := o.session.signedDownloadLink(ctx, obj)
+		if linkErr != nil { return nil, linkErr }
+		if fresh == obj.downloadLink { return nil, err }
+		obj.downloadLink = fresh
+		body, err = obj.Open(ctx, options...)
+		if err != nil { return nil, err }
+	}
+	prefix, err := io.ReadAll(io.LimitReader(body, 4097))
+	if err != nil { body.Close(); return nil, err }
+	if code, ok := BenchDeliveryErrorCode(prefix); ok && code == 400141 {
+		fresh, linkErr := o.session.signedDownloadLink(ctx, obj)
+		if linkErr != nil { body.Close(); return nil, linkErr }
+		if fresh != obj.downloadLink {
+			_ = body.Close()
+			obj.downloadLink = fresh
+			body, err = obj.Open(ctx, options...)
+			if err != nil { return nil, err }
+			prefix, err = io.ReadAll(io.LimitReader(body, 4097))
+			if err != nil { body.Close(); return nil, err }
+		}
+	}
+	return &replayReadCloser{Reader:io.MultiReader(bytes.NewReader(prefix), body), Closer:body}, nil
+}
+func (s *BenchSession) signedDownloadLink(ctx context.Context, obj *Object) (string, error) {
+	alternative, err := obj.fs.apiDownloadLink(ctx, obj.id)
+	if err != nil { return "", err }
+	if len(alternative.DownloadLink) != 1 || alternative.DownloadLink[0].ID != strconv.FormatUint(obj.id, 10) || alternative.FileInfo.Size != obj.size || !BenchSignedDownloadLinkAllowed(alternative.DownloadLink[0].URL) {
+		return "", errors.New("provider signed download link did not match object")
+	}
+	return alternative.DownloadLink[0].URL, nil
+}
+func (s *BenchSession) Remove(ctx context.Context, remote string) error {
+	if !s.owns(remote) {
+		return errors.New("refusing delete outside benchmark directory")
+	}
+	o, err := s.fs.NewObject(ctx, remote)
+	if err != nil {
+		return err
+	}
+	return o.Remove(ctx)
+}
+func (s *BenchSession) VerifyPriorObject(ctx context.Context, runID, name string, size int64, expectedSHA string) error {
+	root, err := BenchRunRoot(runID)
+	if err != nil || name != "single-1MiB.bin" || !BenchObjectNameAllowed(name) || size != benchMiB || len(expectedSHA) != sha256.Size*2 {
+		return errors.New("invalid prior benchmark object")
+	}
+	if _, err = hex.DecodeString(expectedSHA); err != nil { return errors.New("invalid prior benchmark digest") }
+	o, err := s.fs.NewObject(ctx, root+"/"+name)
+	if err != nil { return err }
+	if o.Size() != size { return errors.New("prior benchmark object size mismatch") }
+	in, err := (&benchObject{Object:o, session:s}).Open(ctx)
+	if err != nil { return err }
+	h := sha256.New()
+	read, copyErr := io.Copy(h, io.LimitReader(in, size+1))
+	closeErr := in.Close()
+	if copyErr != nil { return copyErr }
+	if closeErr != nil { return closeErr }
+	if read != size || hex.EncodeToString(h.Sum(nil)) != strings.ToLower(expectedSHA) { return errors.New("prior benchmark object integrity mismatch") }
+	return nil
+}
+func (s *BenchSession) RemovePriorObject(ctx context.Context, runID, name string) error {
+	root, err := BenchRunRoot(runID)
+	if err != nil || name != "single-1MiB.bin" { return errors.New("invalid prior benchmark object") }
+	o, err := s.fs.NewObject(ctx, root+"/"+name)
+	if err != nil { return err }
+	return o.Remove(ctx)
+}
+func (s *BenchSession) Close() { s.transport.CloseIdleConnections() }
+
+// BatchDownloadLinkAudit inspects a bounded batch response without exposing signed URLs.
+func (s *BenchSession) BatchDownloadLinkAudit(ctx context.Context, remotes []string) (BenchBatchLinkSummary, error) {
+	if len(remotes) < 2 || len(remotes) > 8 { return BenchBatchLinkSummary{}, errors.New("invalid batch link test size") }
+	ids := make([]uint64, 0, len(remotes))
+	seen := make(map[uint64]bool, len(remotes))
+	for _, remote := range remotes {
+		if !s.owns(remote) { return BenchBatchLinkSummary{}, errors.New("batch link test outside benchmark scope") }
+		object, err := s.fs.NewObject(ctx, remote)
+		if err != nil { return BenchBatchLinkSummary{}, err }
+		providerObject, ok := object.(*Object)
+		if !ok || providerObject.id == 0 || seen[providerObject.id] { return BenchBatchLinkSummary{}, errors.New("invalid batch link object") }
+		ids = append(ids, providerObject.id)
+		seen[providerObject.id] = true
+	}
+	signKeys, err := s.fs.apiSignPrepare(ctx)
+	if err != nil { return BenchBatchLinkSummary{}, err }
+	opt := NewRequest(http.MethodGet, "/api/download")
+	opt.Parameters.Set("type", "dlink")
+	opt.Parameters.Set("vip", "2")
+	opt.Parameters.Set("sign", sign(signKeys[0], signKeys[1]))
+	opt.Parameters.Set("timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	opt.Parameters.Set("need_speed", "1")
+	parts := make([]string, len(ids))
+	for i, id := range ids { parts[i] = strconv.FormatUint(id, 10) }
+	opt.Parameters.Set("fidlist", "["+strings.Join(parts, ",")+"]")
+	var response api.ResponseDownload
+	if err := s.fs.apiExec(ctx, opt, &response); err != nil { return BenchBatchLinkSummary{}, err }
+	if err := response.Err(); err != nil { return BenchBatchLinkSummary{}, err }
+	if len(response.DownloadLink) != len(ids) { return BenchBatchLinkSummary{Requested:len(ids),Received:len(response.DownloadLink)}, errors.New("batch link response count mismatch") }
+	hosts, expiry := map[string]bool{}, map[int64]bool{}
+	for _, link := range response.DownloadLink {
+		id, err := strconv.ParseUint(link.ID, 10, 64)
+		if err != nil || !seen[id] || !BenchSignedDownloadLinkAllowed(link.URL) { return BenchBatchLinkSummary{}, errors.New("batch link response failed scope validation") }
+		delete(seen,id)
+		u, _ := url.Parse(link.URL)
+		hosts[strings.ToLower(u.Hostname())] = true
+		if value := u.Query().Get("expires"); value != "" {
+			if duration, err := time.ParseDuration(value); err == nil && duration > 0 { expiry[int64(duration.Seconds())] = true
+			} else if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 && seconds <= 86400 { expiry[seconds] = true }
+		}
+	}
+	summary := BenchBatchLinkSummary{Requested:len(ids),Received:len(response.DownloadLink)}
+	for host := range hosts { summary.Hosts = append(summary.Hosts, host) }
+	for seconds := range expiry { summary.ExpiryHintsSeconds = append(summary.ExpiryHintsSeconds, seconds) }
+	sort.Strings(summary.Hosts)
+	sort.Slice(summary.ExpiryHintsSeconds,func(i,j int)bool{return summary.ExpiryHintsSeconds[i]<summary.ExpiryHintsSeconds[j]})
+	return summary,nil
+}
+
+func (s *BenchSession) OpenMultiRange(ctx context.Context, remote string, ranges []BenchByteRange) (*http.Response, error) {
+	if !s.owns(remote) || len(ranges) < 2 || len(ranges) > 4 { return nil, errors.New("invalid multi-range request scope") }
+	object, err := s.fs.NewObject(ctx, remote)
+	if err != nil { return nil, err }
+	providerObject, ok := object.(*Object)
+	if !ok || providerObject.id == 0 { return nil, errors.New("invalid multi-range object") }
+	ordered := append([]BenchByteRange(nil), ranges...)
+	sort.Slice(ordered,func(i,j int)bool{return ordered[i].Start<ordered[j].Start})
+	var total int64
+	for i, item := range ordered {
+		if item.Start < 0 || item.Length <= 0 || item.Length > 64*1024 || item.Start > providerObject.size-item.Length || i>0 && item.Start<ordered[i-1].Start+ordered[i-1].Length { return nil, errors.New("multi-range request exceeds bounds") }
+		total += item.Length
+	}
+	if total > 128*1024 { return nil, errors.New("multi-range request exceeds byte budget") }
+	links, err := s.fs.apiDownloadLink(ctx, providerObject.id)
+	if err != nil { return nil, err }
+	if links.FileInfo.Size != providerObject.size || len(links.DownloadLink) != 1 || links.DownloadLink[0].ID != strconv.FormatUint(providerObject.id,10) || !BenchSignedDownloadLinkAllowed(links.DownloadLink[0].URL) { return nil, errors.New("multi-range signed link failed scope validation") }
+	request, err := http.NewRequestWithContext(ctx,http.MethodGet,links.DownloadLink[0].URL,nil)
+	if err != nil { return nil, err }
+	values:=make([]string,len(ordered))
+	for i,item:=range ordered { values[i]=fmt.Sprintf("%d-%d",item.Start,item.Start+item.Length-1) }
+	request.Header.Set("Range","bytes="+strings.Join(values,","))
+	return s.client.Do(request)
+}
+func SafeBackendError(err error) (string, *int) {
+	var apiErr api.ErrorInterface
+	if errors.As(err, &apiErr) {
+		n := apiErr.ErrorNumber()
+		return "provider_api_error", &n
+	}
+	message := err.Error()
+	for _, item := range []struct{ text, label string }{{"refusing upload outside benchmark directory", "object_scope_rejected"}, {"scoped locator cookie unavailable", "locator_cookie_unavailable"}, {"scoped download cookie unavailable", "download_cookie_unavailable"}, {"scoped API cookie unavailable", "api_cookie_unavailable"}, {"API route rejected by benchmark policy", "api_route_rejected"}, {"request rejected by benchmark policy", "request_policy_rejected"}, {"host rejected by benchmark policy", "host_policy_rejected"}, {"multipart upload stage budget exceeded", "upload_budget_exceeded"}, {"upload is outside its stage budget", "upload_budget_exceeded"}, {"multipart upload outside active stage", "upload_budget_exceeded"}, {"multipart upload path mismatch", "upload_budget_exceeded"}, {"invalid multipart part sequence", "upload_budget_exceeded"}} {
+		if strings.Contains(message, item.text) { return item.label, nil }
+	}
+	return "transfer_failed", nil
+}
+
+func (p *benchPolicy) connectionID(conn net.Conn) int64 {
+	p.connectionMu.Lock()
+	defer p.connectionMu.Unlock()
+	if id := p.connections[conn]; id != 0 { return id }
+	id := atomic.AddInt64(&p.nextConnectionID, 1)
+	p.connections[conn] = id
+	return id
+}
+
+func (p *benchPolicy) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" || req.URL.Port() != "" {
+		return nil, errors.New("request rejected by benchmark policy")
+	}
+	r := req.Clone(req.Context())
+	r.Header = req.Header.Clone()
+	r.Header.Del("Cookie")
+	r.Header.Del("Authorization")
+	r.Header.Del("Proxy-Authorization")
+	r.Header.Set("Accept-Encoding", "identity")
+	host := strings.ToLower(r.URL.Hostname())
+	origin := r.URL.Scheme + "://" + r.URL.Host
+	path := r.URL.EscapedPath()
+	route := ""
+	switch {
+	case isBenchProviderHost(host) && r.Method == http.MethodGet && (path == "" || path == "/" || path == "/main" || path == "/disk" || path == "/disk/home" || path == "/disk/home/" || path == "/login"):
+		cookiePath := path
+		if cookiePath == "" { cookiePath = "/" }
+		cookie := p.cookies[origin][cookiePath]
+		if cookie == "" && origin == p.origin { cookie = p.cookies[origin]["/api/check/login"] }
+		if cookie == "" { return nil, errors.New("scoped provider homepage cookie unavailable") }
+		r.Header.Set("Cookie", cookie)
+		route = "api:homepage-token"
+	case origin == p.origin:
+		if path == "/rest/2.0/pcs/file" && r.Method == http.MethodGet && r.URL.Query().Get("method") == "locateupload" {
+			locatorCookie := BenchCookie(p.cookies[benchLocatorOrigin][path], p.cookies[p.origin]["/api/check/login"])
+			if locatorCookie == "" { return nil, errors.New("scoped locator cookie unavailable") }
+			r.URL.Host = strings.TrimPrefix(benchLocatorOrigin, "https://")
+			r.Host = r.URL.Host
+			origin = benchLocatorOrigin
+			host = r.URL.Hostname()
+			r.Header.Set("Cookie", locatorCookie)
+			route = "api:locateupload"
+		} else {
+			allowed := (r.Method == http.MethodGet && (path == "" || path == "/" || path == "/api/check/login" || path == "/api/list" || path == "/api/filemetas" || path == "/api/download" || path == "/api/home/info" || path == "/rest/2.0/membership/proxy/user")) || (r.Method == http.MethodPost && (path == "/api/precreate" || path == "/api/create" || path == "/api/filemanager" && r.URL.Query().Get("opera") == "delete"))
+			if !allowed {
+				if p.observe != nil { p.observe(BenchRequest{Method:r.Method, Host:host, Route:"policy:api-route-rejected:"+BenchRouteLabel(path)}) }
+				return nil, errors.New("API route rejected by benchmark policy")
+			}
+			cookiePath := path
+			if cookiePath == "" { cookiePath = "/" }
+			cookie := p.cookies[p.origin][cookiePath]
+			if cookie == "" && (path == "" || path == "/") { cookie = BenchCookie("", p.cookies[p.origin]["/api/check/login"]) }
+			if cookie == "" {
+				if p.observe != nil { p.observe(BenchRequest{Method:r.Method, Host:host, Route:"policy:api-cookie-unavailable:"+BenchRouteLabel(path)}) }
+				return nil, errors.New("scoped API cookie unavailable")
+			}
+			r.Header.Set("Cookie", cookie)
+			r.Header.Set("Referer", p.origin+"/main")
+			route = "api:" + strings.TrimPrefix(path, "/")
+			if path == "" || path == "/" { route = "api:homepage-token" }
+		}
+	case BenchLocatorRouteAllowed(host, r.Method, path, r.URL.Query().Get("method")):
+		cookie := BenchCookie(p.cookies[benchLocatorOrigin][path], p.cookies[p.origin]["/api/check/login"])
+		if cookie == "" { return nil, errors.New("scoped locator cookie unavailable") }
+		r.Header.Set("Cookie", cookie)
+		r.Header.Set("Referer", p.origin+"/main")
+		route = "api:locateupload"
+	case host == "kul-cdata.1024terabox.com" && r.Method == http.MethodPost && path == "/rest/2.0/pcs/superfile2" && r.URL.Query().Get("method") == "upload" && strings.HasPrefix(r.URL.Query().Get("path"), p.root+"/"):
+		cookie := p.cookies[benchUploadOrigin][path]
+		if cookie == "" { return nil, errors.New("scoped upload cookie unavailable") }
+		if err := p.reserveUploadPart(r); err != nil {
+			if p.observe != nil { p.observe(BenchRequest{Method:r.Method, Host:host, Route:"policy:upload-budget-rejected"}) }
+			return nil, err
+		}
+		r.Header.Set("Cookie", cookie)
+		route = "upload:part"
+	case host == "dm-d.1024terabox.com" || host == "kul-ddata.1024terabox.com":
+		if r.Method != http.MethodGet || strings.HasPrefix(path, "/api/") {
+			return nil, errors.New("download route rejected by benchmark policy")
+		}
+		cookieOrigin := r.URL.Scheme + "://" + r.URL.Host
+		cookie := p.cookies[cookieOrigin]["/"]
+		if cookie == "" {
+			if p.observe != nil { p.observe(BenchRequest{Method:r.Method, Host:host, Route:"policy:download-cookie-unavailable:"+BenchRouteLabel(path)}) }
+			return nil, errors.New("scoped download cookie unavailable")
+		}
+		r.Header.Set("Cookie", cookie)
+		r.Header.Set("Referer", p.origin+"/main")
+		route = "download:object"
+	default:
+		if p.observe != nil {
+			loggedHost := host
+			if !isBenchProviderHost(host) && host != "dm-d.1024terabox.com" && host != "kul-cdata.1024terabox.com" { loggedHost = "unapproved-host" }
+			p.observe(BenchRequest{Method:r.Method, Host:loggedHost, Route:"policy:host-rejected:"+BenchRouteLabel(path), RequestTarget:BenchRequestTarget(req.URL)})
+		}
+		return nil, errors.New("host rejected by benchmark policy")
+	}
+	var reused atomic.Bool
+	var ttfb, connectionID atomic.Int64
+	var dnsStart, connectStart, tlsStart atomic.Int64
+	var dnsMS, connectMS, tlsMS atomic.Int64
+	started := time.Now()
+	trace := &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) { dnsStart.Store(time.Now().UnixNano()) },
+		DNSDone: func(httptrace.DNSDoneInfo) { if start := dnsStart.Swap(0); start != 0 { dnsMS.Add(time.Since(time.Unix(0, start)).Nanoseconds()) } },
+		ConnectStart: func(_, _ string) { connectStart.Store(time.Now().UnixNano()) },
+		ConnectDone: func(_, _ string, _ error) { if start := connectStart.Swap(0); start != 0 { connectMS.Add(time.Since(time.Unix(0, start)).Nanoseconds()) } },
+		TLSHandshakeStart: func() { tlsStart.Store(time.Now().UnixNano()) },
+		TLSHandshakeDone: func(tls.ConnectionState, error) { if start := tlsStart.Swap(0); start != 0 { tlsMS.Add(time.Since(time.Unix(0, start)).Nanoseconds()) } },
+		GotConn: func(i httptrace.GotConnInfo) { reused.Store(i.Reused); connectionID.Store(p.connectionID(i.Conn)) },
+		GotFirstResponseByte: func() { ttfb.Store(time.Since(started).Nanoseconds()) },
+	}
+	r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+	var requestBytes atomic.Int64
+	if r.Body != nil {
+		r.Body = &countingRequestBody{ReadCloser: r.Body, count: &requestBytes}
+	}
+	rangeStart, rangeLength := parseRange(r.Header.Get("Range"))
+	resp, err := p.inner.RoundTrip(r)
+	headerMS := float64(time.Since(started).Microseconds()) / 1000
+	responseStatus := 0
+	protocol := ""
+	var altSvcProtocols []string
+	contentRange, redirectClass, redirectTarget := "", "", ""
+	if resp != nil {
+		responseStatus, contentRange, protocol = resp.StatusCode, resp.Header.Get("Content-Range"), resp.Proto
+		altSvcProtocols = BenchAltSvcProtocols(resp.Header.Get("Alt-Svc"))
+		if responseStatus >= 300 && responseStatus < 400 {
+			location := resp.Header.Get("Location")
+		resolved, resolveErr := url.Parse(location)
+			if resolveErr == nil && BenchRegionalDownloadRedirectAllowed(req.URL.String(), req.URL.ResolveReference(resolved).String()) { redirectClass = "approved-regional-download-hop" } else { redirectClass = BenchRedirectClass(req.URL.String(), location) }
+			redirectTarget = BenchRedirectTarget(req.URL.String(), location)
+		}
+	}
+	if err == nil && rangeLength > 0 && (responseStatus < 300 || responseStatus >= 400) && !ValidBenchContentRange(responseStatus, contentRange, rangeStart, rangeLength) {
+		resp.Body.Close()
+		err = &benchRangeResponseError{status:responseStatus}
+	}
+	if err != nil {
+		if p.observe != nil {
+			p.observe(BenchRequest{Method: req.Method, Host: host, Route: route, Status: responseStatus, LatencyMS: headerMS, FirstByteMS: float64(ttfb.Load()) / 1e6, BodyMS: float64(time.Since(started).Microseconds()) / 1000, Reused: reused.Load(), RequestBytes: requestBytes.Load(), RangeStart: rangeStart, RangeLength: rangeLength, ContentRange: contentRange, RedirectClass:redirectClass, RedirectTarget:redirectTarget, Protocol: protocol, ConnectionID: connectionID.Load(), DNSMS: float64(dnsMS.Load())/1e6, ConnectMS: float64(connectMS.Load())/1e6, TLSHandshakeMS: float64(tlsMS.Load())/1e6, AltSvcProtocols: altSvcProtocols})
+		}
+		return nil, err
+	}
+	var responseBytes atomic.Int64
+	capture := &responseCapture{}
+	resp.Body = &countingResponseBody{ReadCloser: resp.Body, count: &responseBytes, capture: capture, finish: func() {
+		var obj map[string]json.RawMessage
+		var errno *int
+		if json.Unmarshal(capture.data, &obj) == nil {
+			for _, k := range []string{"errno", "error_code"} {
+				if b := obj[k]; len(b) > 0 {
+					var n int
+					if json.Unmarshal(b, &n) == nil {
+						errno = &n
+						break
+					}
+				}
+			}
+		}
+		if p.observe != nil {
+			first := ttfb.Load()
+			p.observe(BenchRequest{Method: req.Method, Host: host, Route: route, Status: resp.StatusCode, LatencyMS: headerMS, FirstByteMS: float64(first) / 1e6, BodyMS: float64(time.Since(started).Microseconds()) / 1000, Reused: reused.Load(), RequestBytes: requestBytes.Load(), ResponseBytes: responseBytes.Load(), RangeStart: rangeStart, RangeLength: rangeLength, ContentRange: resp.Header.Get("Content-Range"), RedirectClass:redirectClass, RedirectTarget:redirectTarget, Errno: errno, Protocol: protocol, ConnectionID: connectionID.Load(), DNSMS: float64(dnsMS.Load())/1e6, ConnectMS: float64(connectMS.Load())/1e6, TLSHandshakeMS: float64(tlsMS.Load())/1e6, AltSvcProtocols: altSvcProtocols})
+		}
+	}}
+	return resp, nil
+}
+
+func ValidBenchContentRange(status int, value string, start, length int64) bool {
+	return validContentRange(status, value, start, length)
+}
+
+func validContentRange(status int, value string, start, length int64) bool {
+	if status != http.StatusPartialContent {
+		return false
+	}
+	var gotStart, gotEnd, total int64
+	if _, err := fmt.Sscanf(value, "bytes %d-%d/%d", &gotStart, &gotEnd, &total); err != nil {
+		return false
+	}
+	return gotStart == start && gotEnd == start+length-1 && total > gotEnd
+}
+
+func parseRange(value string) (int64, int64) {
+	var start, end int64
+	if _, err := fmt.Sscanf(value, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start {
+		return 0, 0
+	}
+	return start, end - start + 1
+}
+
+type countingRequestBody struct {
+	io.ReadCloser
+	count *atomic.Int64
+}
+
+func (b *countingRequestBody) Read(p []byte) (int, error) {
+	n, e := b.ReadCloser.Read(p)
+	b.count.Add(int64(n))
+	return n, e
+}
+
+type responseCapture struct {
+	mu   sync.Mutex
+	data []byte
+}
+type countingResponseBody struct {
+	io.ReadCloser
+	count   *atomic.Int64
+	capture *responseCapture
+	once    sync.Once
+	finish  func()
+}
+
+func (b *countingResponseBody) Read(p []byte) (int, error) {
+	n, e := b.ReadCloser.Read(p)
+	b.count.Add(int64(n))
+	if n > 0 {
+		b.capture.mu.Lock()
+		if len(b.capture.data) < 512 {
+			keep := 512 - len(b.capture.data)
+			if n < keep {
+				keep = n
+			}
+			b.capture.data = append(b.capture.data, p[:keep]...)
+		}
+		b.capture.mu.Unlock()
+	}
+	if e != nil {
+		b.once.Do(b.finish)
+	}
+	return n, e
+}
+func (b *countingResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.finish)
+	return err
+}

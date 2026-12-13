@@ -19,3 +19,5 @@ prototypes/__pycache__/
 prototypes/phase2/**/bin/
 prototypes/phase2/**/obj/
 prototypes/phase2/results/
+__pycache__/
+*.pyc

@@ -122,6 +122,23 @@ func TestReadResolvesFreshSignedLinkAfterProviderDeliveryError(t *testing.T) {
 	}
 }
 
+func TestRegionalLocatorLeaseRequiresExplicitSuccessHostAndTTL(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"errno":0,"host":"kul-cdata.1024terabox.com","expire":90}`, true},
+		{`{"errno":400141,"host":"kul-cdata.1024terabox.com","expire":90}`, false},
+		{`{"host":"kul-cdata.1024terabox.com","expire":90}`, false},
+		{`{"errno":0,"host":"wrong.invalid","expire":90}`, false},
+		{`{"errno":0,"host":"kul-cdata.1024terabox.com","expire":0}`, false},
+	} {
+		if got := regionalLocatorTTL([]byte(tc.body)); (got > 0) != tc.ok {
+			t.Fatalf("unexpected TTL %v for %s", got, tc.body)
+		}
+	}
+}
+
 func TestRegionalUploadLocatorUsesExactBrowserScope(t *testing.T) {
 	const origin = "https://dm.1024terabox.com"
 	const locator = "/rest/2.0/pcs/file"
@@ -206,6 +223,32 @@ func TestUploadLocatorRetriesOnlyKnownDenialBeforeSubmission(t *testing.T) {
 		status := h.putVerified("/LocalDriveV2Research/run/vol/object", []byte("abc"), false)
 		if status != tc.code || locators != tc.attempts || precreates != tc.attempts-1 {
 			t.Fatalf("locator status %d, attempts %d, precreate %d", status, locators, precreates)
+		}
+	}
+}
+
+func TestPreparedVolumeSkipsOnlyItsDirectoryCreates(t *testing.T) {
+	const origin = "https://dm.1024terabox.com"
+	for _, tc := range []struct {
+		prepared string
+		want     int
+	}{{"", 2}, {"/LocalDriveV2Research/run/vol", 0}, {"/LocalDriveV2Research/run/other", 2}} {
+		creates, metas := 0, 0
+		h := &helper{origin: origin, preparedVolumePath: tc.prepared, cookies: map[string]map[string]string{origin: {"/api/create": "fixture", "/api/filemetas": "fixture"}}, client: &http.Client{Transport: readRoundTripper(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/api/create":
+				creates++
+				return response(`{"errno":0}`), nil
+			case "/api/filemetas":
+				metas++
+				return response(`{"errno":-6}`), nil
+			default:
+				t.Fatalf("unexpected path %s", req.URL.Path)
+				return nil, nil
+			}
+		})}}
+		if status := h.putVerified("/LocalDriveV2Research/run/vol/object", make([]byte, 262144), false); status != 12 || creates != tc.want || metas != 1 || h.preparedVolumePath != "" {
+			t.Fatalf("status %d mkdir %d metas %d prepared %q", status, creates, metas, h.preparedVolumePath)
 		}
 	}
 }

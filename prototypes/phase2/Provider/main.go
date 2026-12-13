@@ -86,17 +86,19 @@ func main() {
 }
 
 type helper struct {
-	in                  *bufio.Reader
-	out                 *os.File
-	client              *http.Client
-	origin, run, volume string
-	cookies             map[string]map[string]string
-	charged             int64
-	initialized         bool
-	disposableFixture   bool
-	transferHost        string
-	transferTrace       string
-	uploadToken         string
+	in                   *bufio.Reader
+	out                  *os.File
+	client               *http.Client
+	origin, run, volume  string
+	cookies              map[string]map[string]string
+	charged              int64
+	initialized          bool
+	disposableFixture    bool
+	transferHost         string
+	transferTrace        string
+	uploadToken          string
+	preparedVolumePath string // One verified disposable directory in this authenticated helper only.
+	regionalLocatorUntil time.Time // In-memory only; helper initialization is single-session.
 }
 
 func run() error {

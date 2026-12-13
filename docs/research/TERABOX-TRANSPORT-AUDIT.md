@@ -1,0 +1,11 @@
+# TeraBox transport audit
+
+Authenticated read-only run `fcaa2138b5cb4342992db6c07b3a8db6` (local `.pi/research-cache/terabox-stress/`): 22 GETs on the disposable benchmark namespace, 19 reused connections. HTTP/2 enabled in the client; all observed responses were HTTP/1.1. No Alt-Svc advertisement observed. Follow-up, credential-free protocol checks on `dm.1024terabox.com`, `dm-d.1024terabox.com`, and `kul-ddata.1024terabox.com`: all selected HTTP/1.1 when offered h2 and HTTP/1.1. With h2 only, the first two returned a no-application-protocol TLS alert and the delivery host completed TLS without ALPN. QUIC handshakes offering h3 on UDP/443 timed out on all three; this does not distinguish filtering from absent service. A WebSocket upgrade on the known `/main` page returned HTTP 302, not 101; the redirect was not followed. No WebSocket file-transfer endpoint was found in the cached integration docs. No signed URL or credentials were used for these checks.
+
+- A 256 KiB verified stream delivered its first 64 KiB at 1.372 s and completed at 1.547 s including link setup. Delivery TTFB for three successful ranges was 470, 125 and 121 ms. Three new connections took 82–99 ms TCP plus 168–262 ms TLS.
+- Two 4 KiB reads on one object used one signed-link lookup, with no retries. Two distinct object IDs returned two individually validated signed links in one lookup; a 3,600 s hint is not a measured lifetime.
+- Two disjoint 4 KiB ranges in one request received HTTP 400 from the delivery host. Stopped without retry. Unsupported for this tested request, not a provider-wide finding.
+- Prior run `5b21e2f1de55498ca8c7af09eb39686f`: 4 MiB aggregate throughput 0.855 / 0.913 / 0.942 decimal MB/s at 1 / 2 / 4 workers. P95 latency 5.155 / 9.222 / 17.578 s. Two connections per host maximum.
+- Prior single 256 MiB upload in `5a0e4ecb63c24cf3b661b8cb88f5f955`: 64 part requests, 62 reused connections; independent SHA-256 passed. Parallel upload benefit, durable resume, in-place updates and provider-side deduplication not verified.
+
+Recommendation: pool connections, favor one interactive reader, combine adjacent requested bytes in one contiguous range rather than a multipart request, and validate identity, exact ranges and bytes. Treat signed links as short-lived hints. No production changes or Phase 5 acceptance implied.

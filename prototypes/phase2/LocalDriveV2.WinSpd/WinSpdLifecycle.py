@@ -446,7 +446,8 @@ def cycle(cfg):
     def shutdown(child):
         child.stdin.write(b'shutdown\n')
         child.stdin.flush()
-        child.wait(timeout=20)
+        # The host returns only after publishing its remaining dirty chunks.
+        child.wait(timeout=cfg.deadline)
         if child.returncode != 0:
             raise RuntimeError(f'WinSpd shutdown exited {child.returncode}')
     child, mount = start(0)
