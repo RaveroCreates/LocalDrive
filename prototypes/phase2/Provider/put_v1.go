@@ -20,14 +20,32 @@ import (
 	"github.com/rclone/rclone/backend/terabox"
 )
 
-func (h *helper) objectClient() (*http.Client, *putHTTP) {
-	client := *h.client
-	wire := &putHTTP{inner: client.Transport, origin: h.origin, cookies: h.cookies[h.origin], regionalRootCookie: h.cookies["https://www.1024terabox.com"]["/"], downloadCookies: map[string]string{approvedDownloadOrigin: h.cookies[approvedDownloadOrigin]["/"], approvedRegionalDownloadOrigin: h.cookies[approvedRegionalDownloadOrigin]["/"], approvedRegionalDeliveryOrigin: h.cookies[approvedRegionalDeliveryOrigin]["/"]}, remaining: 20}
-	if h.origin == regionalWebOrigin {
-		wire.locatorCookie = h.cookies[approvedRegionalDownloadOrigin][uploadLocatorRoute]
+type backendSession = terabox.LocalDriveSession
+
+// A long-lived REST client must not retain a previous operation's signed URL,
+// redirect grants, request budget or trace. Carry those only in the call context.
+type operationKey struct{}
+type objectTransport struct{}
+
+func (objectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	wire, ok := req.Context().Value(operationKey{}).(*putHTTP)
+	if !ok {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, errors.New("missing transfer policy")
 	}
-	client.Transport = wire
+	return wire.RoundTrip(req)
+}
+
+func (h *helper) objectClient() *http.Client {
+	client := *h.client
+	client.Transport = objectTransport{}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		wire, ok := req.Context().Value(operationKey{}).(*putHTTP)
+		if !ok || len(via) == 0 {
+			return http.ErrUseLastResponse
+		}
 		if len(via) == 1 && req.Method == http.MethodGet && wire.download == req.URL.String() &&
 			via[0].URL.Scheme+"://"+via[0].URL.Host == approvedRegionalDownloadOrigin &&
 			req.URL.Scheme+"://"+req.URL.Host == approvedRegionalDeliveryOrigin {
@@ -38,35 +56,84 @@ func (h *helper) objectClient() (*http.Client, *putHTTP) {
 		}
 		return nil
 	}
-	return &client, wire
+	return &client
+}
+
+func (h *helper) newWire() *putHTTP {
+	wire := &putHTTP{
+		inner: h.client.Transport, origin: h.origin, cookies: h.cookies[h.origin],
+		regionalRootCookie: h.cookies["https://www.1024terabox.com"]["/"],
+		downloadCookies: map[string]string{
+			approvedDownloadOrigin:         h.cookies[approvedDownloadOrigin]["/"],
+			approvedRegionalDownloadOrigin: h.cookies[approvedRegionalDownloadOrigin]["/"],
+			approvedRegionalDeliveryOrigin: h.cookies[approvedRegionalDeliveryOrigin]["/"],
+		},
+		remaining: 20,
+	}
+	if h.origin == regionalWebOrigin {
+		wire.locatorCookie = h.cookies[approvedRegionalDownloadOrigin][uploadLocatorRoute]
+	}
+	return wire
+}
+
+func (h *helper) beginObject(ctx context.Context, wire *putHTTP) (context.Context, error) {
+	if h.session == nil {
+		session, err := terabox.NewLocalDriveSession(h.objectClient(), h.origin, wire.cookies["/api/filemetas"], h.uploadToken)
+		if err != nil {
+			return nil, err
+		}
+		h.session = session
+	}
+	return context.WithValue(ctx, operationKey{}, wire), nil
+}
+
+func (h *helper) finishObject(ctx context.Context, wire *putHTTP, status byte) byte {
+	h.transferTrace = summarizeTransfer(wire.trace)
+	if wire.denied != 0 {
+		status = wire.denied
+	}
+	if ctx.Err() != nil {
+		status = 34
+	}
+	if status != 0 {
+		// Drop backend state, not the helper's transfer accounting. Never replay a PUT.
+		h.resetSession()
+	} else if !wire.locatorUntil.IsZero() {
+		h.regionalLocatorUntil = wire.locatorUntil
+	}
+	return status
 }
 
 func (h *helper) getVerified(path string, size int) ([]byte, byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	client, wire := h.objectClient()
+	wire := h.newWire()
 	wire.readOnly = true
-	data, status := terabox.LocalDriveGet(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, size, wire.allowDownload, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
-	h.transferTrace = summarizeTransfer(wire.trace)
-	if ctx.Err() != nil {
-		return nil, 34
+	ctx, err := h.beginObject(ctx, wire)
+	if err != nil {
+		return nil, 10
 	}
-	if wire.denied != 0 {
-		return nil, wire.denied
+	data, status := h.session.Get(ctx, path, size, wire.allowDownload, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
+	if status = h.finishObject(ctx, wire, status); status != 0 {
+		return nil, status
 	}
-	return data, status
+	return data, 0
 }
 
 func (h *helper) putVerified(path string, data []byte, verifyOnly bool) byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	client, wire := h.objectClient()
-	cachedHost := ""
-	if h.origin == regionalWebOrigin && wire.locatorCookie != "" && time.Now().Before(h.regionalLocatorUntil) {
-		cachedHost = strings.TrimPrefix(approvedUploadOrigin, "https://")
+	wire := h.newWire()
+	ctx, err := h.beginObject(ctx, wire)
+	if err != nil {
+		return 10
+	}
+	var locatorUntil time.Time
+	if h.origin == regionalWebOrigin && wire.locatorCookie != "" {
+		locatorUntil = h.regionalLocatorUntil
 	}
 	volumePath := libpath.Dir(path)
-	result := terabox.LocalDrivePutVerified(ctx, client, h.origin, wire.cookies["/api/filemetas"], path, h.uploadToken, data, verifyOnly, h.preparedVolumePath == volumePath, cachedHost, func(link string) bool {
+	result := h.session.PutVerified(ctx, path, data, verifyOnly, h.preparedVolumePath == volumePath, locatorUntil, func(link string) bool {
 		if parsed, err := url.Parse(link); err == nil {
 			h.transferHost = parsed.Hostname()
 		}
@@ -88,18 +155,9 @@ func (h *helper) putVerified(path string, data []byte, verifyOnly bool) byte {
 		wire.partOrigin = destination
 		return true
 	}, wire.takeDownloadDenial, func(note string) { wire.trace = append(wire.trace, note) })
-	h.transferTrace = summarizeTransfer(wire.trace)
-	if !verifyOnly && result == 0 && wire.denied == 0 {
+	result = h.finishObject(ctx, wire, result)
+	if !verifyOnly && result == 0 {
 		h.preparedVolumePath = volumePath
-	}
-	if result != 0 || wire.denied != 0 {
-		h.preparedVolumePath = ""
-		h.regionalLocatorUntil = time.Time{}
-	} else if !wire.locatorUntil.IsZero() {
-		h.regionalLocatorUntil = wire.locatorUntil
-	}
-	if wire.denied != 0 {
-		return wire.denied
 	}
 	return result
 }

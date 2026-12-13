@@ -19,7 +19,7 @@ import (
 )
 
 // LocalDriveVerifyLogin runs V1 login and root verification with caller-bounded HTTP.
-// The helper is a single-operation process and never installs file-backed config.
+// Login has a separate request policy and never installs file-backed config.
 func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, cookie string, loginOrigin func() string) error {
 	if err := config.SetConfigPath(""); err != nil {
 		return err
@@ -47,14 +47,26 @@ func LocalDriveVerifyLogin(ctx context.Context, client *http.Client, origin, coo
 	return nil
 }
 
-// LocalDrivePutVerified uses the pinned V1 multipart calls with one part and no
-// overwrite. Its caller confines all requests and credential destinations.
-func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, cookie, target, sessionToken string, payload []byte, verifyOnly, volumePrepared bool, cachedUploadHost string, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool, note func(string)) byte {
-	if config.SetConfigPath("") != nil {
-		return 10
+// LocalDriveSession owns one pinned backend and REST client, as in BenchSession.
+// The helper serializes all calls, including independent readback after PUT.
+type LocalDriveSession struct {
+	fs *Fs
+}
+
+func NewLocalDriveSession(client *http.Client, origin, cookie, token string) (*LocalDriveSession, error) {
+	if err := config.SetConfigPath(""); err != nil {
+		return nil, err
 	}
 	opt := &Options{Cookie: valuedCookie(cookie), Domain: origin, UploadThreads: 1}
-	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: opt, client: rest.NewClient(client), jsToken: sessionToken}
+	return &LocalDriveSession{fs: &Fs{
+		name: "localdrivev2object", baseURL: origin, opt: opt,
+		client: rest.NewClient(client), jsToken: token,
+	}}, nil
+}
+
+// PutVerified retains the mounted protocol's no-overwrite and SHA-256 checks.
+func (s *LocalDriveSession) PutVerified(ctx context.Context, target string, payload []byte, verifyOnly, volumePrepared bool, locatorUntil time.Time, allowDownload func(string) bool, approveUploadHost func(string) bool, downloadDenied func() bool, note func(string)) byte {
+	f := s.fs
 	if !verifyOnly && !volumePrepared {
 		volume := path.Dir(target)
 		run := path.Dir(volume)
@@ -72,7 +84,11 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 		if !api.ErrIsNum(err, -9) {
 			return 12
 		}
-		f.uploadHost = cachedUploadHost
+		// Only a verified, unexpired locator may cross operations. Even on a
+		// cache hit, approveUploadHost must authorize this particular part.
+		if !time.Now().Before(locatorUntil) {
+			f.uploadHost = ""
+		}
 		for attempt := 0; f.uploadHost == ""; attempt++ {
 			err = f.apiFileLocateUpload(ctx)
 			if err == nil {
@@ -129,12 +145,8 @@ func LocalDrivePutVerified(ctx context.Context, client *http.Client, origin, coo
 	return 0
 }
 
-func LocalDriveGet(ctx context.Context, client *http.Client, origin, cookie, target, token string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {
-	if config.SetConfigPath("") != nil {
-		return nil, 10
-	}
-	f := &Fs{name: "localdrivev2object", baseURL: origin, opt: &Options{Cookie: valuedCookie(cookie), Domain: origin}, client: rest.NewClient(client), jsToken: token}
-	return localDriveGet(ctx, f, target, size, allowDownload, downloadDenied, note)
+func (s *LocalDriveSession) Get(ctx context.Context, target string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {
+	return localDriveGet(ctx, s.fs, target, size, allowDownload, downloadDenied, note)
 }
 
 func localDriveGet(ctx context.Context, f *Fs, target string, size int, allowDownload func(string) bool, downloadDenied func() bool, note func(string)) ([]byte, byte) {

@@ -156,7 +156,7 @@ func TestRegionalUploadLocatorUsesExactBrowserScope(t *testing.T) {
 		}
 		return response(`{"errno":0}`), nil
 	})}}
-	client, _ := h.objectClient()
+	client := &http.Client{Transport: h.newWire()}
 	req, _ := http.NewRequest(http.MethodGet, origin+locator+"?method=locateupload", nil)
 	req.Header.Set("Cookie", "ndus=never-forward")
 	req.Header.Set("Authorization", "fixture")
@@ -175,7 +175,7 @@ func TestRegionalUploadLocatorUsesExactBrowserScope(t *testing.T) {
 		}
 	}
 	delete(h.cookies[approvedRegionalDownloadOrigin], locator)
-	client, _ = h.objectClient()
+	client.Transport = h.newWire()
 	if bad, err := client.Get(origin + locator + "?method=locateupload"); err == nil {
 		bad.Body.Close()
 		t.Fatal("locator without scoped cookies reached the backend")

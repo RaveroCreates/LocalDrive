@@ -1,6 +1,8 @@
 # Mounted vs standalone TeraBox: Phase 5
 
-The mounted helper does not call `BenchSession.Upload`. It shares pinned protocol primitives, not the benchmark's long-lived backend instance or upload workflow.
+## Before Phase 5A (15bf9f8)
+
+The mounted helper at that revision does not call `BenchSession.Upload`. It shares pinned protocol primitives, not the benchmark's long-lived backend instance or upload workflow.
 
 | Saved trace / stage | Object sizes | All HTTP / object | All HTTP / MiB | Control API / object (per MiB) | Reused HTTP | Median completion gap |
 |---|---|---:|---:|---:|---:|---:|
@@ -16,3 +18,11 @@ Counts from `terabox-stress/5a0e4ecb63c24cf3b661b8cb88f5f955/requests.jsonl` gro
 Both paths use a private browser bootstrap, scoped cookies and an in-memory page token; different runs are not proof of identical session state. Benchmark keeps one transport/client/Fs, calls pinned `apiFileUpload`, and locates once via `uploadHostMX.Do`. Benchmark uses a setup namespace and splits a large object into 4 MiB multipart requests. Mounted helper keeps the underlying Go connection pool but wraps the client per operation, constructs a new Fs, verifies the exact target before upload, performs a single-part no-overwrite upload and checks cloud bytes. The scoped locator lease requires explicit success, exact host and positive expiry. Trace cannot establish which condition did or didn't hold on earlier successes. Never infer a lease from HTTP 200. The mounted pressure traces do not have HTTP events for successful operations, so exact mounted wire counts/reuse/timing cannot be reconstructed from ACKs.
 
 Smallest isolated difference addressed: mounted initialization used to request both run and volume mkdir on **every** PUT. Now a helper skips both only after a successful verified PUT in that same volume, invalidates its hint on failure and does not skip the object existence check. This is not caching authorization or suppressing a provider refusal. The same-size 256 KiB mock test counts 2/0/2 directory requests for unprepared/same/other volume and exactly one target metadata request for all three. No changes to cloud format, dirty retention, chunk sizes, barriers or concurrency. This experiment does not prove why a provider returns 400141.
+
+## Phase 5A implementation and offline evidence
+
+The mounted provider now keeps one `LocalDriveSession` across serial object operations. It adopts the benchmark's backend and connection lifetime while keeping the mounted provider's no-overwrite, exact-path, scoped credential, locator expiry and SHA-256 checks. The previous helper already pooled TCP connections. Session reuse by itself does not establish a speedup or explain errno 400141.
+
+- The pinned Go suite passed all 18 top-level tests with and without the race detector. The direct suite passed all six. The loopback TLS regression passed ten consecutive runs. Before forcing expiry it recorded 38 HTTP requests over four TLS connections (one per simulated host), two uploads and one locator call with a 90-second lease. It also checked a missing lease, failed locator, closed idle connections and corrupt data.
+- A separate offline process test used the .NET 10 app's `TeraBoxTransport` and a test-only Go overlay directing network traffic to the local TLS fixture. Three 256 KiB uploads, three explicit verifications and twelve 64 KiB slice reads succeeded over the normal private pipes. The fixture saw 74 requests, four TLS connections and one locator call. Slice reads still verify full objects. The Windows x64 helper cross-build excludes the test overlay.
+- Phase 5B remains open. On an authenticated disposable Windows volume, test 4 KiB, 44 MiB and 80 MiB in order with the 40 MiB pressure cache. For each, require a successful flush, clean dismount, advanced receipt and independent SHA-256 recovery from a fresh cache. Preserve dirty data on failure. Record locator outcomes without credentials or signed links. No live TeraBox or WinSpd result is implied by the offline tests.

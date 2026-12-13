@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -97,16 +98,34 @@ type helper struct {
 	transferHost         string
 	transferTrace        string
 	uploadToken          string
-	preparedVolumePath string // One verified disposable directory in this authenticated helper only.
-	regionalLocatorUntil time.Time // In-memory only; helper initialization is single-session.
+	session              *backendSession // One per authenticated helper. The pipe dispatches frames serially.
+	preparedVolumePath   string          // One verified disposable directory in this authenticated helper only.
+	regionalLocatorUntil time.Time       // In-memory only; helper initialization is single-session.
 }
 
-func run() error {
+func newProviderTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
 	transport.MaxResponseHeaderBytes = 64 * 1024
 	transport.ResponseHeaderTimeout = 10 * time.Second
+	// Match the benchmark pool, keeping the mounted helper's tighter deadlines.
+	transport.MaxIdleConns = 8
+	transport.MaxIdleConnsPerHost = 2
+	transport.MaxConnsPerHost = 2
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	return transport
+}
+
+func (h *helper) resetSession() {
+	h.session = nil
+	h.preparedVolumePath = ""
+	h.regionalLocatorUntil = time.Time{}
+}
+
+func run() error {
+	transport := newProviderTransport()
 	defer transport.CloseIdleConnections()
 	h := &helper{in: bufio.NewReader(os.Stdin), out: os.Stdout, client: &http.Client{
 		Transport: transport, Timeout: 15 * time.Second,
@@ -306,9 +325,11 @@ func (h *helper) read(p []byte) []byte {
 			return append([]byte{result}, "key "+sha+"; "+h.transferTrace...)
 		}
 		if len(body) != int(total) {
+			h.resetSession()
 			return []byte{35}
 		}
 		if sha256.Sum256(body) != sha256Key(sha) {
+			h.resetSession()
 			return []byte{36}
 		}
 		return encodeRead(body, off, want)

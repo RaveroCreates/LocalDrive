@@ -2,7 +2,7 @@
   "module": "localdrivev2/terabox-helper",
   "buildDependencies": "Standard library for the direct probe; the sign-in helper links the pinned upstream backend with the local V1 verifier overlay",
   "origin": "github.com/gulp79/rclone-extra@56bf13885494819bc801302ddf881279bdac7262",
-  "originUse": "Pinned upstream login implementation for the v1backend build; exact-key reads remain a separate protocol probe",
+  "originUse": "Pinned login, metadata, upload and verified object readback in the mounted v1backend helper",
   "sourceHashes": {
     "terabox.go": "295710ba3c4104d10011cc6e5e65b2dbce11bb8380903b46c86da5b876b7c465",
     "terabox-api.go": "b52abbf02e8522b98219104da3c0cd2e949c64ba326e1d700400340c215a7841",
@@ -13,15 +13,15 @@
   "archiveSha256": "ef91a12247a32a2ec27071688d7acd3e6b0e96e9419bb7bec3cc29770a424635",
   "localImplementation": {
     "helper": "main.go",
-    "helperSha256": "25943531896095ac7b7b8b870aee42e63ebb31af9c2d6b27d7c13de078ecebb7",
+    "helperSha256": "c6e086984522916399353acf95845c0e458666b47ca971fe2e6448b9748fc585",
     "transport": "../LocalDriveV2.Core/Provider/TeraBoxTransport.cs",
-    "transportSha256": "c43f9e54d02564f09bc424a9b9a663c688649339893d00d5b803113bb1bd28e8",
+    "transportSha256": "a7400d5374bad37b3d1773bd5b7cbd9e0b3084c9a6a2a383af95ad585bc7076f",
     "v1Verifier": "login_v1.go",
     "v1VerifierSha256": "dfaf82534d485ec8f4382d161a6c85fa7628ac492f0c91cc464d61d41931bde9",
     "v1Overlay": "v1_login_overlay.go.txt",
-    "v1OverlaySha256": "31613109ba962ffc814543cc7d21950ce63383a70195e7e4dc9c3bee777502ac",
+    "v1OverlaySha256": "4b2301c14161c0f1cb2bbd2bd08637e03abbbd93cef1bd505a058ffff3afd51c",
     "v1Upload": "put_v1.go",
-    "v1UploadSha256": "df5f319d09d0c765cb54f1bd7c4f8058e7c316260fbd596f460065d6aa4ad6b8",
-    "summary": "pinned login and bounded root verification; single-part V1 upload scoped to disposable run/volume and independently SHA-256-verified readback; delete refused"
+    "v1UploadSha256": "0e8cb91ab2f2eb62e504eabfa9de7155b83e7a377a355ed1e4e956fbb18b72e4",
+    "summary": "Pinned login and bounded root verification. One in-memory TeraBox backend per authenticated helper, scoped per-object requests, no-overwrite uploads and SHA-256 readback. Delete refused."
   }
 }
